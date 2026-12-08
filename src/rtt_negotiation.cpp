@@ -84,6 +84,29 @@ int32_t         s_LastLoggedHsRawRtt = -1;
 int32_t         s_LastLoggedHsDelay  = -1;
 bool            s_LoggedOutdated30FpsHost = false;
 
+// [LeagueFix] true once the session Host's worst-RTT broadcast (chan 3, subCmd 0x09) has arrived for
+// the current match. League / tournament "parallel" battle groups (two non-host battlers fighting while
+// the Host fights in another group) never receive it: vanilla then derives each side's input delay from
+// its OWN local RTT sample, so the pair can seed different delays (seen in logs: 68 ms -> 7 f vs
+// 61 ms -> 6 f). ccNetInputBuffer pre-confirms frames 0..delay-1 for every member and the first frame a
+// peer transmits is its own delay, so the lower-delay peer waits forever for a frame the higher-delay
+// peer never sends (stuck at frame delay-1, 30 s Timeout -> both battlers dropped).
+std::atomic<bool> s_HostRttBroadcastSeenForMatch{false};
+
+// Local battler in a battle group that received no Host RTT broadcast for this match (caller checks !Host).
+bool IsParallelGroupBattler(const ccNetFreeBattleSync* pSync) noexcept {
+    return pSync && pSync->m_myPlayerIdx >= 0 && !s_HostRttBroadcastSeenForMatch.load();
+}
+
+// Deterministic delay shared by both StormNetcode battlers of a parallel group (no RTT-dependent input,
+// so both peers always seed the same value). ForcedDelayFrames (if set) overrides it.
+int32_t GetParallelGroupAgreedDelayFrames() noexcept {
+    if (g_Config.forced_delay_frames >= 1) {
+        return std::clamp(g_Config.forced_delay_frames, 1, 16);
+    }
+    return (GetEngineBattleFps() == 30) ? 2 : 4;
+}
+
 void ResetPerMatchRttWindows() noexcept {
     s_HostLocalRttWin.Reset();
     s_HostBattler0RttWin.Reset();
@@ -380,6 +403,9 @@ int32_t ResolveTargetDelayForSync(ccNetFreeBattleSync* pSync, int32_t rttMs) {
     const bool isHost = IsLocalSessionHost();
     g_Telemetry.localIsHost.store(isHost);
     if (!isHost) {
+        if (IsParallelGroupBattler(pSync)) {
+            return std::clamp(GetParallelGroupAgreedDelayFrames() + extraOffset, 1, 16);
+        }
         if (g_HostHandshakeObserved.load()) {
             const int32_t negotiated = g_NegotiatedTargetDelay.load();
             if (negotiated >= 1) return std::clamp(negotiated + extraOffset, 1, 16);
@@ -612,6 +638,7 @@ void __fastcall hk_SyncBase_Initialize(void* pSyncBase) {
             }
         }
 
+        s_HostRttBroadcastSeenForMatch.store(false);
         g_NegotiatedTargetDelay.store(-1);
         g_PeerMinDelayFloor.store(0);
         g_CapturedHostRawRttMs.store(0);
@@ -775,6 +802,7 @@ void __fastcall hk_SyncBase_RecvHostWorstRTT(void* pSyncBase, void* pArg2, uint8
     if (pPacket) {
         const uint32_t subCmd = *reinterpret_cast<const uint32_t*>(pPacket + 0x0C);
         if (subCmd == 0x09) {
+            s_HostRttBroadcastSeenForMatch.store(true);
             g_Telemetry.localIsHost.store(false);
             const int32_t broadcastRtt = *reinterpret_cast<const int32_t*>(pPacket + 0x10);
             g_AuthoritativeHostRttMs.store(broadcastRtt);
@@ -1054,6 +1082,9 @@ void __fastcall hk_SetupFrameSyncAndBuffers(ccNetFreeBattleSync* pSync) {
     }
 
     const int32_t savedRtt = pSync->m_worstRttMs;
+    // Must be evaluated before ResolveTargetDelayForSync (same predicate it uses for the Client path).
+    const bool parallelGroup = g_Config.enable_custom_delay && g_Config.delay_mode == 1 &&
+                               IsParallelGroupBattler(pSync) && !IsLocalSessionHost();
     int32_t targetDelay    = std::clamp(ResolveTargetDelayForSync(pSync, savedRtt), 1, 16);
     g_NegotiationPendingForMatch.store(false);
     g_LastSyncInitTickMs.store(0);
@@ -1064,6 +1095,16 @@ void __fastcall hk_SetupFrameSyncAndBuffers(ccNetFreeBattleSync* pSync) {
     pSync->m_worstRttMs = GetSyntheticRttForFrames(std::clamp(std::max(targetDelay, 8), 2, 16));
     oSetupFrameSync(pSync);
     pSync->m_worstRttMs = savedRtt;
+
+    if (parallelGroup) {
+        // Vanilla ccNetFreeBattleSync::UpdateMemberDelay re-derives m_netDelayFrames from m_worstRttMs
+        // when a watcher joins mid-match. Store the synthetic RTT of the agreed delay (exactly what a
+        // StormNetcode Host broadcasts in Host groups) so both peers keep deriving the same value.
+        pSync->m_worstRttMs = GetSyntheticRttForFrames(targetDelay - pSync->m_extraDelayOffset);
+        LogNetcode("[LeagueFix] Parallel battle group (no Host RTT broadcast): agreed delay %d f for both battlers "
+                   "(local RTT %d ms alone would give %d f -> start deadlock if peers differ).",
+                   targetDelay, savedRtt, ComputeVanillaDelayFrames(savedRtt, pSync->m_extraDelayOffset));
+    }
 
     if (pSync->m_netDelayFrames != targetDelay && pSync->m_pInputBuffer &&
         g_fnInputBufReset && g_fnInputBufSeedFrames) {
@@ -1097,7 +1138,15 @@ void __fastcall hk_UpdateMemberCountAndDelay(ccNetFreeBattleSync* pSync, int32_t
         return;
     }
     if (pSync->m_bIsStarted != 0) {
+        const int32_t prevMembers = pSync->m_memberCount;
+        const int32_t prevDelay   = pSync->m_netDelayFrames;
         oUpdateMemberDelay(pSync, memberCount);
+        if (pSync->m_memberCount != prevMembers || pSync->m_netDelayFrames != prevDelay) {
+            LogNetcode("[SyncDiag] Mid-match UpdateMemberDelay: members %d -> %d | delay %d -> %d f (worstRtt=%d ms, myIdx=%d, frame=%d)",
+                       prevMembers, pSync->m_memberCount, prevDelay, pSync->m_netDelayFrames, pSync->m_worstRttMs,
+                       pSync->m_myPlayerIdx,
+                       pSync->m_pInputBuffer ? pSync->m_pInputBuffer->m_currentSyncFrame : -1);
+        }
         return;
     }
     const int32_t savedRtt = pSync->m_worstRttMs;

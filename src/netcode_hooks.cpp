@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cstring>
 #include <cstdio>
+#include <cstdarg>
 #include <intrin.h>
 
 // ============================================================================
@@ -623,6 +624,379 @@ void P2PDiagTick(ccNetFreeBattleSync* pSync) noexcept {
 }
 } // namespace
 
+// ============================================================================
+// [GameTrace] TEMPORARY diagnostics (league round-transition investigation):
+//   - NSUNSC.exe+0x127BF80 is the game's compiled-out debug printf (spills rdx/r8/r9 and returns;
+//     6530 call sites, no data references). Hooking it forwards the game's OWN internal trace
+//     (scene / battle / league / network messages) into storm_netcode.log while an online session
+//     exists, rate-limited per format string. The original is a no-op, so it is never called.
+//   - ccSceneFreeBattleNextRound::CtrlState (+0x6B4220, between-round state machine, state at +0x150,
+//     wait counter at +0x140): logs every state transition and reports states that do not advance
+//     (state 3 waits for support characters with NO timeout in vanilla).
+//   - UI method invoker (+0x72C350, rdx = movie key, r9 = method): logs round/result HUD calls such as
+//     SetNextStateRoundStart, so HUD round flow can be compared with the battle state machine.
+// ============================================================================
+namespace {
+
+constexpr uintptr_t kRva_GameDebugPrintf    = 0x127BF80;
+constexpr uintptr_t kRva_NextRoundCtrlState = 0x06B4220;
+constexpr uintptr_t kRva_UiInvokeMethod     = 0x072C350;
+
+constexpr uint8_t kPrologue_GameDebugPrintf[]    = { 0x48, 0x89, 0x54, 0x24, 0x10, 0x4C, 0x89, 0x44, 0x24, 0x18, 0x4C, 0x89, 0x4C, 0x24, 0x20, 0xC3 };
+constexpr uint8_t kPrologue_NextRoundCtrlState[] = { 0x40, 0x56, 0x48, 0x83, 0xEC, 0x40, 0x48, 0x63, 0x81, 0x50, 0x01, 0x00, 0x00, 0x48, 0x8B, 0xF1 };
+constexpr uint8_t kPrologue_UiInvokeMethod[]     = { 0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x6C, 0x24, 0x10, 0x48, 0x89, 0x74, 0x24, 0x18, 0x57 };
+
+using fnGameDebugPrintf_t = void (*)(const char* fmt, ...);
+using fnNextRoundCtrl_t   = void (__fastcall*)(void* pScene);
+using fnUiInvoke_t        = void* (__fastcall*)(void* pThis, const char* key, void* arg, const char* method);
+
+fnGameDebugPrintf_t oGameDebugPrintf = nullptr;
+fnNextRoundCtrl_t   oNextRoundCtrl   = nullptr;
+fnUiInvoke_t        oUiInvoke        = nullptr;
+
+uintptr_t s_RdataBegin = 0;
+uintptr_t s_RdataEnd   = 0;
+
+constexpr size_t   kGameTraceSlots      = 4096;   // power of two
+constexpr uint32_t kGameTraceBurst      = 6;      // first N hits of each message are logged
+constexpr uint32_t kGameTraceEvery      = 500;    // afterwards 1 of every N hits (with count)
+constexpr uint32_t kGameTraceMaxLines   = 12000;  // per game session
+constexpr uint32_t kGameTracePerSecond  = 120;    // protects the 256-line log ring from bursts
+
+struct GameTraceSlot {
+    std::atomic<uintptr_t> key{0};
+    std::atomic<uint32_t>  hits{0};
+};
+GameTraceSlot          s_GameTraceSlots[kGameTraceSlots];
+std::atomic<uint32_t>  s_GameTraceLines{0};
+std::atomic<uint64_t>  s_GameTraceSecond{0};
+std::atomic<uint32_t>  s_GameTraceInSecond{0};
+
+void ResolveGameTraceRdataRange() noexcept {
+    if (!g_BaseAddress) return;
+    const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(g_BaseAddress);
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE) return;
+    const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(g_BaseAddress + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE) return;
+    const IMAGE_SECTION_HEADER* sec = IMAGE_FIRST_SECTION(nt);
+    for (WORD i = 0; i < nt->FileHeader.NumberOfSections; ++i) {
+        if (std::memcmp(sec[i].Name, ".rdata", 6) == 0) {
+            s_RdataBegin = g_BaseAddress + sec[i].VirtualAddress;
+            s_RdataEnd   = s_RdataBegin + sec[i].Misc.VirtualSize;
+            return;
+        }
+    }
+}
+
+bool GameTraceOnline() noexcept {
+    if (!g_BaseAddress) return false;
+    const uint8_t* pNetMgr = *reinterpret_cast<const uint8_t* const*>(g_BaseAddress + StormRva::kGlobalNetManagerPtr);
+    return pNetMgr && *reinterpret_cast<const void* const*>(pNetMgr + 0xF8) != nullptr;
+}
+
+// Returns the 1-based hit count of this key (format string / method name pointer).
+uint32_t GameTraceHit(uintptr_t key) noexcept {
+    const size_t h = static_cast<size_t>(((key >> 2) * 0x9E3779B97F4A7C15ULL) >> 52);
+    for (size_t i = 0; i < 32; ++i) {
+        GameTraceSlot& s = s_GameTraceSlots[(h + i) & (kGameTraceSlots - 1)];
+        uintptr_t cur = s.key.load(std::memory_order_acquire);
+        if (cur == 0) {
+            uintptr_t expected = 0;
+            cur = s.key.compare_exchange_strong(expected, key, std::memory_order_acq_rel) ? key : expected;
+        }
+        if (cur == key) {
+            return s.hits.fetch_add(1, std::memory_order_relaxed) + 1;
+        }
+    }
+    return 0xFFFFFFFFu; // table saturated: treat as extremely frequent
+}
+
+bool GameTraceAdmit(uint32_t hit) noexcept {
+    if (hit > kGameTraceBurst && (hit % kGameTraceEvery) != 0) return false;
+    const uint64_t sec = GetTickCount64() / 1000ULL;
+    uint64_t prev = s_GameTraceSecond.load(std::memory_order_relaxed);
+    if (prev != sec && s_GameTraceSecond.compare_exchange_strong(prev, sec, std::memory_order_relaxed)) {
+        s_GameTraceInSecond.store(0, std::memory_order_relaxed);
+    }
+    if (s_GameTraceInSecond.fetch_add(1, std::memory_order_relaxed) >= kGameTracePerSecond) return false;
+    return s_GameTraceLines.fetch_add(1, std::memory_order_relaxed) < kGameTraceMaxLines;
+}
+
+size_t TraceAppend(char* out, size_t pos, size_t cap, const char* s) noexcept {
+    while (*s && pos + 1 < cap) out[pos++] = *s++;
+    out[pos] = '\0';
+    return pos;
+}
+
+// Copies at most maxChars printable characters of a (possibly wide) C string. May fault: callers run under SEH.
+void TraceCopyString(char* dst, size_t cap, const void* src, bool wide, int maxChars) {
+    if (cap == 0) return;
+    size_t n = 0;
+    if (!src) {
+        TraceAppend(dst, 0, cap, "(null)");
+        return;
+    }
+    if (reinterpret_cast<uintptr_t>(src) < 0x10000) {
+        TraceAppend(dst, 0, cap, "(bad)");
+        return;
+    }
+    if (maxChars < 0 || maxChars > 160) maxChars = 160;
+    for (int i = 0; i < maxChars && n + 1 < cap; ++i) {
+        unsigned int ch = wide ? static_cast<unsigned int>(static_cast<const wchar_t*>(src)[i])
+                               : static_cast<unsigned int>(static_cast<const unsigned char*>(src)[i]);
+        if (ch == 0) break;
+        if (wide && ch > 0x7F) ch = '?';
+        dst[n++] = (ch < 0x20) ? ' ' : static_cast<char>(ch);
+    }
+    dst[n] = '\0';
+}
+
+// Minimal printf subset formatter: never writes through %n, never hands an unvalidated format to the CRT.
+void FormatGameTraceUnsafe(char* out, size_t cap, const char* fmt, va_list ap) {
+    size_t pos = 0;
+    out[0] = '\0';
+    const char* p = fmt;
+    for (int guard = 0; *p && pos + 1 < cap && guard < 256; ++guard) {
+        if (*p != '%') {
+            out[pos++] = *p++;
+            out[pos]   = '\0';
+            continue;
+        }
+        ++p;
+        if (*p == '%') {
+            out[pos++] = '%';
+            out[pos]   = '\0';
+            ++p;
+            continue;
+        }
+        char flags[8] = {};
+        int  nf = 0;
+        while (*p && (*p == '-' || *p == '+' || *p == ' ' || *p == '#' || *p == '0') && nf < 6) flags[nf++] = *p++;
+        int width = -1;
+        if (*p == '*') { width = va_arg(ap, int); ++p; }
+        else if (*p >= '0' && *p <= '9') { width = 0; while (*p >= '0' && *p <= '9') width = width * 10 + (*p++ - '0'); }
+        int prec = -1;
+        if (*p == '.') {
+            ++p;
+            if (*p == '*') { prec = va_arg(ap, int); ++p; }
+            else { prec = 0; while (*p >= '0' && *p <= '9') prec = prec * 10 + (*p++ - '0'); }
+        }
+        width = std::clamp(width, -1, 48);
+        prec  = std::clamp(prec, -1, 48);
+        bool wide64 = false, longFlag = false;
+        if (p[0] == 'h') { ++p; if (*p == 'h') ++p; }
+        else if (p[0] == 'l' && p[1] == 'l') { wide64 = true; p += 2; }
+        else if (p[0] == 'l') { longFlag = true; ++p; }
+        else if (p[0] == 'I' && p[1] == '6' && p[2] == '4') { wide64 = true; p += 3; }
+        else if (p[0] == 'I' && p[1] == '3' && p[2] == '2') { p += 3; }
+        else if (p[0] == 'I' || p[0] == 'z' || p[0] == 'j' || p[0] == 't') { wide64 = true; ++p; }
+        else if (p[0] == 'L') { ++p; }
+        const char conv = *p;
+        if (!conv) break;
+        ++p;
+
+        char spec[32];
+        int  sp = 0;
+        spec[sp++] = '%';
+        for (int i = 0; i < nf; ++i) spec[sp++] = flags[i];
+        if (width >= 0) sp += std::snprintf(spec + sp, sizeof(spec) - sp, "%d", width);
+        if (prec >= 0)  sp += std::snprintf(spec + sp, sizeof(spec) - sp, ".%d", prec);
+
+        char tmp[200];
+        tmp[0] = '\0';
+        switch (conv) {
+            case 'd': case 'i': {
+                const long long v = wide64 ? va_arg(ap, long long) : static_cast<long long>(va_arg(ap, int));
+                spec[sp++] = 'l'; spec[sp++] = 'l'; spec[sp++] = 'd'; spec[sp] = '\0';
+                std::snprintf(tmp, sizeof(tmp), spec, v);
+                break;
+            }
+            case 'u': case 'x': case 'X': case 'o': {
+                const unsigned long long v = wide64 ? va_arg(ap, unsigned long long)
+                                                    : static_cast<unsigned long long>(va_arg(ap, unsigned int));
+                spec[sp++] = 'l'; spec[sp++] = 'l'; spec[sp++] = conv; spec[sp] = '\0';
+                std::snprintf(tmp, sizeof(tmp), spec, v);
+                break;
+            }
+            case 'c': case 'C': {
+                const int c = va_arg(ap, int);
+                tmp[0] = (c >= 0x20 && c < 0x7F) ? static_cast<char>(c) : '?';
+                tmp[1] = '\0';
+                break;
+            }
+            case 's': case 'S': {
+                const void* sptr = va_arg(ap, const void*);
+                char sv[164];
+                TraceCopyString(sv, sizeof(sv), sptr, conv == 'S' || longFlag, prec);
+                spec[sp++] = 's'; spec[sp] = '\0';
+                std::snprintf(tmp, sizeof(tmp), (width >= 0) ? spec : "%s", sv);
+                break;
+            }
+            case 'p': {
+                const void* v = va_arg(ap, const void*);
+                std::snprintf(tmp, sizeof(tmp), "%p", v);
+                break;
+            }
+            case 'f': case 'F': case 'e': case 'E': case 'g': case 'G': case 'a': case 'A': {
+                const double v = va_arg(ap, double);
+                spec[sp++] = conv; spec[sp] = '\0';
+                std::snprintf(tmp, sizeof(tmp), spec, v);
+                break;
+            }
+            case 'n': {
+                (void)va_arg(ap, void*); // consume, never write
+                break;
+            }
+            default: {
+                // Unknown conversion: emit the rest verbatim (argument alignment can no longer be trusted).
+                pos = TraceAppend(out, pos, cap, "%");
+                pos = TraceAppend(out, pos, cap, p - 1);
+                return;
+            }
+        }
+        pos = TraceAppend(out, pos, cap, tmp);
+    }
+}
+
+bool TryFormatGameTrace(char* out, size_t cap, const char* fmt, va_list ap) noexcept {
+    __try {
+        FormatGameTraceUnsafe(out, cap, fmt, ap);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        if (cap) out[0] = '\0';
+        return false;
+    }
+}
+
+bool TryCopyCString(char* dst, size_t cap, const char* src) noexcept {
+    __try {
+        TraceCopyString(dst, cap, src, false, static_cast<int>(cap) - 1);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        if (cap) dst[0] = '\0';
+        return false;
+    }
+}
+
+void SanitizeTraceLine(char* s) noexcept {
+    size_t len = std::strlen(s);
+    for (size_t i = 0; i < len; ++i) {
+        if (s[i] == '\r' || s[i] == '\n' || s[i] == '\t') s[i] = ' ';
+    }
+    while (len > 0 && s[len - 1] == ' ') s[--len] = '\0';
+}
+
+void hk_GameDebugPrintf(const char* fmt, ...) {
+    const uintptr_t f = reinterpret_cast<uintptr_t>(fmt);
+    if (f < s_RdataBegin || f >= s_RdataEnd || !GameTraceOnline()) return;
+    const uint32_t hit = GameTraceHit(f);
+    if (!GameTraceAdmit(hit)) return;
+
+    char buf[640];
+    va_list ap;
+    va_start(ap, fmt);
+    const bool ok = TryFormatGameTrace(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    if (!ok) {
+        LogNetcode("[Game] <unreadable argument> fmt=+0x%llX", static_cast<unsigned long long>(f - g_BaseAddress));
+        return;
+    }
+    SanitizeTraceLine(buf);
+    if (buf[0] == '\0') return;
+    if (hit > kGameTraceBurst) {
+        LogNetcode("[Game] %s  (x%u)", buf, hit);
+    } else {
+        LogNetcode("[Game] %s", buf);
+    }
+}
+
+struct NextRoundSnap {
+    int32_t state;
+    int32_t wait;
+    int32_t f158;
+    int32_t f15c;
+    int32_t f160;
+};
+
+bool ReadNextRoundSnap(const void* pScene, NextRoundSnap* out) noexcept {
+    __try {
+        const auto* b = static_cast<const uint8_t*>(pScene);
+        out->state = *reinterpret_cast<const int32_t*>(b + 0x150);
+        out->wait  = *reinterpret_cast<const int32_t*>(b + 0x140);
+        out->f158  = *reinterpret_cast<const int32_t*>(b + 0x158);
+        out->f15c  = *reinterpret_cast<const int32_t*>(b + 0x15C);
+        out->f160  = *reinterpret_cast<const int32_t*>(b + 0x160);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+const void* s_NrScene        = nullptr;
+int32_t     s_NrState        = -99;
+uint64_t    s_NrTicksInState = 0;
+uint64_t    s_NrSceneTicks   = 0;
+uint32_t    s_NrLines        = 0;
+
+void __fastcall hk_NextRoundCtrlState(void* pScene) {
+    NextRoundSnap before{};
+    const bool okBefore = pScene && ReadNextRoundSnap(pScene, &before);
+    oNextRoundCtrl(pScene);
+    NextRoundSnap after{};
+    if (!okBefore || !ReadNextRoundSnap(pScene, &after) || s_NrLines > 3000) return;
+
+    if (pScene != s_NrScene || (before.state == 0 && s_NrState > 0)) {
+        s_NrScene        = pScene;
+        s_NrState        = before.state;
+        s_NrTicksInState = 0;
+        s_NrSceneTicks   = 0;
+        ++s_NrLines;
+        LogNetcode("[NextRound] Between-round scene started (state=%d, online=%d)", before.state, GameTraceOnline() ? 1 : 0);
+    }
+    ++s_NrSceneTicks;
+    if (after.state != s_NrState) {
+        ++s_NrLines;
+        LogNetcode("[NextRound] state %d -> %d after %llu ticks (scene tick %llu, wait=%d, f158=%d f15c=%d f160=%d)",
+                   s_NrState, after.state,
+                   static_cast<unsigned long long>(s_NrTicksInState + 1),
+                   static_cast<unsigned long long>(s_NrSceneTicks),
+                   after.wait, after.f158, after.f15c, after.f160);
+        s_NrState        = after.state;
+        s_NrTicksInState = 0;
+    } else if ((++s_NrTicksInState % 300ULL) == 0ULL) {
+        ++s_NrLines;
+        LogNetcode("[NextRound] still in state %d for %llu ticks (wait=%d, f158=%d f15c=%d f160=%d)",
+                   after.state, static_cast<unsigned long long>(s_NrTicksInState),
+                   after.wait, after.f158, after.f15c, after.f160);
+    }
+}
+
+bool UiMethodOfInterest(const char* m) noexcept {
+    static const char* const kKeys[] = { "Round", "Result", "Win", "Lose", "Draw", "TimeUp", "TimeOver",
+                                         "TimeCounter", "PostBattle", "BattleEnd", "Judge", "Finish", "KO" };
+    for (const char* k : kKeys) {
+        if (std::strstr(m, k)) return true;
+    }
+    return false;
+}
+
+void* __fastcall hk_UiInvoke(void* pThis, const char* key, void* arg, const char* method) {
+    if (method && GameTraceOnline()) {
+        char m[72];
+        if (TryCopyCString(m, sizeof(m), method) && m[0] && UiMethodOfInterest(m)) {
+            const uint32_t hit = GameTraceHit(reinterpret_cast<uintptr_t>(method) ^ 0x1);
+            if (GameTraceAdmit(hit)) {
+                char k[72];
+                TryCopyCString(k, sizeof(k), key);
+                LogNetcode("[UI] %s.%s%s", k, m, (hit > kGameTraceBurst) ? "  (repeated)" : "");
+            }
+        }
+    }
+    return oUiInvoke(pThis, key, arg, method);
+}
+
+} // namespace
+
 void __fastcall hk_CtrlBattleSync(void* pBattleBase) {
     if (!pBattleBase) {
         oCtrlBattleSync(pBattleBase);
@@ -1217,6 +1591,23 @@ void InitializeNetcodeHooks() {
                 ++installedCount;
             }
         }
+
+        // [GameTrace] TEMPORARY league diagnostics (see block above hk_CtrlBattleSync).
+        ResolveGameTraceRdataRange();
+        const HookDescriptor traceHooks[] = {
+            { "Game::DebugPrintf (trace -> log)",           kRva_GameDebugPrintf,    kPrologue_GameDebugPrintf,    sizeof(kPrologue_GameDebugPrintf),    reinterpret_cast<LPVOID>(&hk_GameDebugPrintf),    reinterpret_cast<LPVOID*>(&oGameDebugPrintf) },
+            { "ccSceneFreeBattleNextRound::CtrlState",      kRva_NextRoundCtrlState, kPrologue_NextRoundCtrlState, sizeof(kPrologue_NextRoundCtrlState), reinterpret_cast<LPVOID>(&hk_NextRoundCtrlState), reinterpret_cast<LPVOID*>(&oNextRoundCtrl) },
+            { "ccUiFlash::InvokeMethod (round HUD trace)",  kRva_UiInvokeMethod,     kPrologue_UiInvokeMethod,     sizeof(kPrologue_UiInvokeMethod),     reinterpret_cast<LPVOID>(&hk_UiInvoke),           reinterpret_cast<LPVOID*>(&oUiInvoke) },
+        };
+        expectedCount += static_cast<int>(std::size(traceHooks));
+        for (const auto& h : traceHooks) {
+            if (VerifyAndInstallHook(h)) {
+                ++installedCount;
+            }
+        }
+        LogNetcode("[LeagueFix] Diagnostic build: parallel-group delay agreement ON | game trace .rdata=[+0x%llX..+0x%llX)",
+                   static_cast<unsigned long long>(s_RdataBegin ? s_RdataBegin - g_BaseAddress : 0),
+                   static_cast<unsigned long long>(s_RdataEnd ? s_RdataEnd - g_BaseAddress : 0));
     }
 
     InstallLobbyWaitDeadlockHooks(&installedCount, &expectedCount);
