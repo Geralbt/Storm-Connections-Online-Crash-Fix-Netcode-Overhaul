@@ -2,6 +2,7 @@
 #include "MinHook.h"
 #include <algorithm>
 #include <cstring>
+#include <cstdio>
 #include <intrin.h>
 
 // ============================================================================
@@ -489,6 +490,139 @@ void __fastcall hk_ReceiveWatcherPackets(ccNetFreeBattleSync* pSync) {
 //    governing the intrusive "Transmitting..." dark UI modal (+0x504).
 // ============================================================================
 
+// ============================================================================
+// [P2PDiag] TEMPORARY diagnostic (league parallel-fight investigation):
+// Once per second during the first 30 s of every match (and while stalled), logs the
+// Steam P2P session state between this PC and every other session member, using the
+// game's own ISteamNetworking context (same call path as NSUNSC.exe+0x10B137C).
+// ============================================================================
+namespace {
+struct DiagP2PState {           // P2PSessionState_t (Steamworks)
+    uint8_t  active;            // m_bConnectionActive
+    uint8_t  connecting;        // m_bConnecting
+    uint8_t  error;             // m_eP2PSessionError
+    uint8_t  relay;             // m_bUsingRelay
+    int32_t  bytesQueued;       // m_nBytesQueuedForSend
+    int32_t  packetsQueued;     // m_nPacketsQueuedForSend
+    uint32_t remoteIp;          // m_nRemoteIP
+    uint16_t remotePort;        // m_nRemotePort
+    uint16_t pad;
+};
+using fnSteamCtxInit_t   = void* (*)(void* pCtx);
+using fnGetP2PState_t    = bool (__fastcall*)(void* pThis, uint64_t steamId, DiagP2PState* pOut);
+
+void*    s_DiagLastSync        = nullptr;
+int32_t  s_DiagLastStarted     = 0;
+uint64_t s_DiagMatchTicks      = 0;
+uint64_t s_DiagLinesThisMatch  = 0;
+int32_t  s_DiagLastCoercion    = 0;
+int8_t   s_DiagResolved        = 0;   // 0 = not tried, 1 = ok, -1 = failed
+uintptr_t s_DiagCtx            = 0;
+uintptr_t s_DiagIatSlot        = 0;
+
+bool DiagResolveSteamNetworking() noexcept {
+    if (s_DiagResolved != 0) return s_DiagResolved > 0;
+    s_DiagResolved = -1;
+    if (!g_BaseAddress) return false;
+    __try {
+        // Verify game code at +0x10B137C: lea rcx,[rip+ctx] (48 8D 0D) ; call [rip+iat] (FF 15)
+        const uint8_t* site = reinterpret_cast<const uint8_t*>(g_BaseAddress + 0x10B137C);
+        if (site[0] != 0x48 || site[1] != 0x8D || site[2] != 0x0D || site[7] != 0xFF || site[8] != 0x15) {
+            LogNetcode("[P2PDiag] Steam networking call site mismatch, diagnostics disabled.");
+            return false;
+        }
+        const int32_t d1 = *reinterpret_cast<const int32_t*>(site + 3);
+        const int32_t d2 = *reinterpret_cast<const int32_t*>(site + 9);
+        s_DiagCtx     = reinterpret_cast<uintptr_t>(site) + 7 + d1;
+        s_DiagIatSlot = reinterpret_cast<uintptr_t>(site) + 13 + d2;
+        s_DiagResolved = 1;
+        LogNetcode("[P2PDiag] enabled (ctx=+0x%llX, iat=+0x%llX).",
+                   static_cast<unsigned long long>(s_DiagCtx - g_BaseAddress),
+                   static_cast<unsigned long long>(s_DiagIatSlot - g_BaseAddress));
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+bool DiagGetP2PState(uint64_t steamId, DiagP2PState* out) noexcept {
+    __try {
+        auto fnCtx = *reinterpret_cast<fnSteamCtxInit_t*>(s_DiagIatSlot);
+        if (!fnCtx) return false;
+        void** ppIface = reinterpret_cast<void**>(fnCtx(reinterpret_cast<void*>(s_DiagCtx)));
+        if (!ppIface || !*ppIface) return false;
+        void* iface = *ppIface;
+        auto vtbl = *reinterpret_cast<void***>(iface);
+        auto fn = reinterpret_cast<fnGetP2PState_t>(vtbl[6]);   // ISteamNetworking::GetP2PSessionState
+        std::memset(out, 0, sizeof(*out));
+        return fn(iface, steamId, out);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+void P2PDiagTick(ccNetFreeBattleSync* pSync) noexcept {
+    if (!pSync) return;
+    __try {
+        if (pSync != s_DiagLastSync || (pSync->m_bIsStarted && !s_DiagLastStarted)) {
+            s_DiagLastSync = pSync;
+            s_DiagMatchTicks = 0;
+            s_DiagLinesThisMatch = 0;
+            s_DiagLastCoercion = 0;
+        }
+        s_DiagLastStarted = pSync->m_bIsStarted;
+        if (!pSync->m_bIsStarted) return;
+        ++s_DiagMatchTicks;
+
+        const bool coercionNow = (pSync->m_coercionReason != 0 && pSync->m_coercionReason != s_DiagLastCoercion);
+        if (coercionNow) s_DiagLastCoercion = pSync->m_coercionReason;
+        const bool windowTick = (s_DiagMatchTicks <= 1800 && (s_DiagMatchTicks % 60 == 1));
+        const bool stallTick  = (pSync->m_stallFrameCounter > 30 && (s_DiagMatchTicks % 60 == 1));
+        if (!(windowTick || stallTick || coercionNow)) return;
+        if (s_DiagLinesThisMatch >= 150) return;
+        if (!DiagResolveSteamNetworking()) return;
+        ++s_DiagLinesThisMatch;
+
+        const auto* pSession = reinterpret_cast<const uint8_t*>(pSync->m_pNetSession);
+        const int32_t myIdx  = pSync->m_myPlayerIdx;
+        const int32_t mySlot = (myIdx >= 0 && myIdx < 4) ? myIdx : (pSync->m_battlerCount + pSync->m_myWatcherIdx);
+        const int32_t myMember = (mySlot >= 0 && mySlot < 8) ? pSync->m_memberIds[mySlot] : -1;
+
+        char line[900];   // LogNetcode formats into a 960-byte buffer
+        int  n = _snprintf_s(line, sizeof(line), _TRUNCATE,
+                             "[P2PDiag] t=%llu f=%d myIdx=%d me=m%d battlers=[m%d,m%d] stall=%d coercion=%d |",
+                             static_cast<unsigned long long>(s_DiagMatchTicks),
+                             pSync->m_pInputBuffer ? pSync->m_pInputBuffer->m_currentSyncFrame : -1,
+                             myIdx, myMember,
+                             static_cast<int>(pSync->m_memberIds[0]), static_cast<int>(pSync->m_memberIds[1]),
+                             pSync->m_stallFrameCounter, pSync->m_coercionReason);
+        if (pSession && n > 0) {
+            // Same bound the game uses when it walks the session slot table (NSUNSC.exe+0x10F332B: [session+0x2C]).
+            int32_t slotCount = *reinterpret_cast<const int32_t*>(pSession + 0x2C);
+            if (slotCount < 0 || slotCount > 8) slotCount = 8;
+            for (int32_t i = 0; i < slotCount && n > 0 && n < static_cast<int>(sizeof(line)) - 96; ++i) {
+                const uint8_t* entry = pSession + 0x13C + static_cast<size_t>(i) * 0x48;
+                const uint64_t sid  = *reinterpret_cast<const uint64_t*>(entry + 0x38);
+                const int32_t  mid  = *reinterpret_cast<const int32_t*>(entry + 0x40);
+                if (!IsValidSteamId(sid) || mid == myMember) continue;
+                DiagP2PState st{};
+                const bool ok = DiagGetP2PState(sid, &st);
+                const int  w = _snprintf_s(line + n, sizeof(line) - n, _TRUNCATE,
+                                           " m%d(..%04X):%s act=%u conn=%u err=%u relay=%u q=%dB/%dp |",
+                                           mid, static_cast<unsigned>(sid & 0xFFFF), ok ? "" : "noSession",
+                                           static_cast<unsigned>(st.active), static_cast<unsigned>(st.connecting),
+                                           static_cast<unsigned>(st.error), static_cast<unsigned>(st.relay),
+                                           st.bytesQueued, st.packetsQueued);
+                if (w <= 0) break;
+                n += w;
+            }
+        }
+        LogNetcode("%s", line);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
+} // namespace
+
 void __fastcall hk_CtrlBattleSync(void* pBattleBase) {
     if (!pBattleBase) {
         oCtrlBattleSync(pBattleBase);
@@ -538,6 +672,7 @@ void __fastcall hk_CtrlBattleSync(void* pBattleBase) {
     }
 
     oCtrlBattleSync(pBattleBase);
+    P2PDiagTick(pSync);
 
     // Telemetry periodic report (every 300 battle ticks = 5 seconds at 60 FPS)
     uint64_t totalTicks = g_Telemetry.totalBattleFrames.fetch_add(1, std::memory_order_relaxed) + 1;
