@@ -93,9 +93,47 @@ bool            s_LoggedOutdated30FpsHost = false;
 // peer never sends (stuck at frame delay-1, 30 s Timeout -> both battlers dropped).
 std::atomic<bool> s_HostRttBroadcastSeenForMatch{false};
 
-// Local battler in a battle group that received no Host RTT broadcast for this match (caller checks !Host).
+// [LeagueFix 2] The broadcast alone is not proof that this fight is the Host's group: once a league has run
+// in a lobby, battlers of the OTHER group also receive the Host's subCmd 0x09 (9 Dec log, m13: "Host has
+// StormNetcode mod ... Agreed Delay=1" while fighting m12 in the parallel group; its partner did not get it
+// -> 1 f vs 4 f -> stuck at frame 0 -> 30 s Timeout). So in league / tournament battle-sync scenes the
+// broadcast only counts when its sender is one of this fight's two battlers (pSync->m_memberIds[0..1]).
+// Both battlers of a fight see the same member pair, so they always take the same decision.
+std::atomic<int32_t> s_HostRttBroadcastSenderId{-1};
+std::atomic<bool>    s_LeagueSyncScene{false};
+
+constexpr uintptr_t kRva_VtblLeagueBattleSync     = 0x192D310; // ccSceneNetworkLeagueBattleSync
+constexpr uintptr_t kRva_VtblTournamentBattleSync = 0x1931630; // ccSceneNetworkTournamentBattleSync
+
+bool IsLeagueOrTournamentSyncScene(const void* pSyncBase) noexcept {
+    if (!pSyncBase || !g_BaseAddress) return false;
+    __try {
+        const uintptr_t vt = *reinterpret_cast<const uintptr_t*>(pSyncBase);
+        return vt == g_BaseAddress + kRva_VtblLeagueBattleSync || vt == g_BaseAddress + kRva_VtblTournamentBattleSync;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+int32_t GetSessionHostMemberId() noexcept;
+
+// League: the Host RTT broadcast of this match came from somebody who is not fighting in this battle group.
+// (+0x08 of the 24-byte RTT packet is the sender = Host member id; StormNetcode Hosts stamp it the same way.)
+// Never "foreign" while the session Host itself is one of this fight's battlers: that IS the Host group.
+bool HostBroadcastIsForeign(const ccNetFreeBattleSync* pSync) noexcept {
+    if (!pSync || !s_LeagueSyncScene.load() || !s_HostRttBroadcastSeenForMatch.load()) return false;
+    const int32_t sender = s_HostRttBroadcastSenderId.load();
+    const int32_t m0     = static_cast<int32_t>(pSync->m_memberIds[0]);
+    const int32_t m1     = static_cast<int32_t>(pSync->m_memberIds[1]);
+    if (sender < 0 || m0 < 0 || m1 < 0 || sender == m0 || sender == m1) return false;
+    const int32_t hostId = GetSessionHostMemberId();
+    return !(hostId > 0 && (hostId == m0 || hostId == m1));
+}
+
+// Local battler in a battle group without its own Host RTT broadcast for this match (caller checks !Host).
 bool IsParallelGroupBattler(const ccNetFreeBattleSync* pSync) noexcept {
-    return pSync && pSync->m_myPlayerIdx >= 0 && !s_HostRttBroadcastSeenForMatch.load();
+    if (!pSync || pSync->m_myPlayerIdx < 0) return false;
+    return !s_HostRttBroadcastSeenForMatch.load() || HostBroadcastIsForeign(pSync);
 }
 
 // Deterministic delay shared by both StormNetcode battlers of a parallel group (no RTT-dependent input,
@@ -566,6 +604,7 @@ int32_t ComputeHostAuthoritativeTargetDelay(int32_t rttMs, int32_t minFloor, int
 // ============================================================================
 
 void __fastcall hk_SyncBase_Initialize(void* pSyncBase) {
+    s_LeagueSyncScene.store(IsLeagueOrTournamentSyncScene(pSyncBase));
     const int32_t  prevMatchPeakFrame    = s_MatchPeakSyncFrame;
     const uint64_t prevMatchStallCount   = s_MatchStallsAtPeakFrame;
     const uint64_t prevMatchNetStalls    = s_MatchNetStallsAtPeakFrame;
@@ -639,6 +678,7 @@ void __fastcall hk_SyncBase_Initialize(void* pSyncBase) {
         }
 
         s_HostRttBroadcastSeenForMatch.store(false);
+        s_HostRttBroadcastSenderId.store(-1);
         g_NegotiatedTargetDelay.store(-1);
         g_PeerMinDelayFloor.store(0);
         g_CapturedHostRawRttMs.store(0);
@@ -802,6 +842,7 @@ void __fastcall hk_SyncBase_RecvHostWorstRTT(void* pSyncBase, void* pArg2, uint8
     if (pPacket) {
         const uint32_t subCmd = *reinterpret_cast<const uint32_t*>(pPacket + 0x0C);
         if (subCmd == 0x09) {
+            s_HostRttBroadcastSenderId.store(*reinterpret_cast<const int32_t*>(pPacket + 0x08));
             s_HostRttBroadcastSeenForMatch.store(true);
             g_Telemetry.localIsHost.store(false);
             const int32_t broadcastRtt = *reinterpret_cast<const int32_t*>(pPacket + 0x10);
@@ -1101,7 +1142,12 @@ void __fastcall hk_SetupFrameSyncAndBuffers(ccNetFreeBattleSync* pSync) {
         // when a watcher joins mid-match. Store the synthetic RTT of the agreed delay (exactly what a
         // StormNetcode Host broadcasts in Host groups) so both peers keep deriving the same value.
         pSync->m_worstRttMs = GetSyntheticRttForFrames(targetDelay - pSync->m_extraDelayOffset);
-        LogNetcode("[LeagueFix] Parallel battle group (no Host RTT broadcast): agreed delay %d f for both battlers "
+        if (HostBroadcastIsForeign(pSync)) {
+            LogNetcode("[LeagueFix] Host RTT broadcast came from m%d, who is not in this fight [m%d,m%d] -> ignored (it belongs to the other battle group).",
+                       s_HostRttBroadcastSenderId.load(),
+                       static_cast<int32_t>(pSync->m_memberIds[0]), static_cast<int32_t>(pSync->m_memberIds[1]));
+        }
+        LogNetcode("[LeagueFix] Parallel battle group (no Host RTT broadcast for this fight): agreed delay %d f for both battlers "
                    "(local RTT %d ms alone would give %d f -> start deadlock if peers differ).",
                    targetDelay, savedRtt, ComputeVanillaDelayFrames(savedRtt, pSync->m_extraDelayOffset));
     }

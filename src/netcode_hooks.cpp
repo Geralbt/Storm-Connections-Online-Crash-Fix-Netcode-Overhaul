@@ -906,7 +906,8 @@ uint8_t ClassifyTraceFormat(const char* fmt) noexcept {
         if (std::strstr(f, k)) return 2;
     }
     static const char* const kKey[] = { "Begin", "Round", "ROUND", "Winner", "Judge", "TimeUp", "TimeOver", "Draw",
-                                        "Result", "Coercion", "BattleState", "DEAD", "Dead" };
+                                        "Result", "Coercion", "BattleState", "DEAD", "Dead", "Initialize", "BattleGroup",
+                                        "StartFrameSync", "SetBattleGroup" };
     for (const char* k : kKey) {
         if (std::strstr(f, k)) return 3;
     }
@@ -2294,7 +2295,7 @@ void InitializeNetcodeHooks() {
                 ++installedCount;
             }
         }
-        LogNetcode("[LeagueFix] Build 4: parallel-group delay agreement ON | RoundsFix (rounds-to-win = 2 on every PC) ON | RoundFix (get-up rescue) %s | game trace .rdata=[+0x%llX..+0x%llX)",
+        LogNetcode("[LeagueFix] Build 5: parallel-group delay agreement ON (broadcast sender checked) | RoundsFix (rounds-to-win = 2 on every PC) ON | RoundFix (get-up rescue) %s | game trace .rdata=[+0x%llX..+0x%llX)",
                    oBetweenRoundLoserAct ? "ON" : "OFF (hook failed)",
                    static_cast<unsigned long long>(s_RdataBegin ? s_RdataBegin - g_BaseAddress : 0),
                    static_cast<unsigned long long>(s_RdataEnd ? s_RdataEnd - g_BaseAddress : 0));
