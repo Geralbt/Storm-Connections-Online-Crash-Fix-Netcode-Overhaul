@@ -5,6 +5,7 @@
 #include <atomic>
 #include <cctype>
 #include <cstring>
+#include <new>
 #include <string>
 #include <vector>
 
@@ -27,6 +28,14 @@
 // read of that reader during this parse is written to <game>\mod_dump\<path> at the position it came from.
 // Nothing in the game changes: the hooks only copy bytes that the game reads anyway. Without
 // mod_dump_filter.txt the hooks are not even installed.
+//
+// [FileMod] Loose-file replacement (step 2)
+// Every file found under <game>\mods\ (same relative path as in the game, e.g.
+// mods\data\spc\2sskspl2_fin01.xfbin) is used INSTEAD of the archive's copy: while the game parses that path,
+// the stream reads (and the end-of-file check, RVA 0x132D6A0, which otherwise compares with the archive file's
+// size) are answered from the loose file in memory. The archives are never touched; delete the file from mods\
+// to get the original back. The loose file must be a decrypted xfbin (starts with "NUCC"), e.g. an edited
+// copy of a file from mod_dump\.
 // ============================================================================
 
 namespace StormInternal {
@@ -35,18 +44,22 @@ namespace {
 
 constexpr uintptr_t kRva_XfbinParse = 0x1286860;
 constexpr uintptr_t kRva_StreamRead = 0x132D6F0;
+constexpr uintptr_t kRva_StreamEof  = 0x132D6A0; // eof(reader): source size == [reader + 0] && source finished
 constexpr size_t    kXfbin_PathPtr  = 0x1D0;
 constexpr size_t    kXfbin_Reader   = 0x20;
 
 constexpr uint8_t kPrologue_XfbinParse[] = { 0x48, 0x89, 0x5C, 0x24, 0x18, 0x55, 0x56, 0x57, 0x48, 0x83, 0xEC, 0x40 };
 constexpr uint8_t kPrologue_StreamRead[] = { 0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x6C, 0x24, 0x10,
                                              0x48, 0x89, 0x74, 0x24, 0x18, 0x57 };
+constexpr uint8_t kPrologue_StreamEof[]  = { 0x40, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x8B, 0xD9, 0x48, 0x8B, 0x49, 0x18 };
 
 using fnXfbinParse_t = uintptr_t(__fastcall*)(void* xfb, void* src);
 using fnStreamRead_t = uint32_t(__fastcall*)(void* reader, void* dst, uint32_t n);
+using fnStreamEof_t  = int32_t(__fastcall*)(void* reader);
 
 fnXfbinParse_t oXfbinParse = nullptr;
 fnStreamRead_t oStreamRead = nullptr;
+fnStreamEof_t  oStreamEof  = nullptr;
 
 std::wstring             s_GameDir;
 std::vector<std::string> s_DumpFilters; // lower-case substrings
@@ -67,6 +80,19 @@ struct ThreadDump {
     bool     failed  = false;
 };
 thread_local ThreadDump t_Dump;
+
+// [FileMod] loose replacement files (lower-case relative paths, backslashes) and the per-thread active one.
+std::vector<std::wstring> s_ModFiles;
+bool                      s_ReplaceEnabled = false;
+std::atomic<int>          s_ActiveReplaces{0};
+std::atomic<uint32_t>     s_ReplacesUsed{0};
+
+struct ThreadReplace {
+    void*    reader = nullptr;
+    uint8_t* data   = nullptr;
+    uint32_t size   = 0;
+};
+thread_local ThreadReplace t_Replace;
 
 // ---------------------------------------------------------------------------- helpers
 
@@ -162,6 +188,85 @@ void LoadDumpFilters() {
     s_DumpEnabled = !s_DumpFilters.empty();
 }
 
+std::wstring ToLowerW(std::wstring s) {
+    for (wchar_t& c : s) {
+        if (c >= L'A' && c <= L'Z') c = static_cast<wchar_t>(c - L'A' + L'a');
+    }
+    return s;
+}
+
+void ScanModFolder(const std::wstring& dirAbs, const std::wstring& rel, int depth) {
+    if (depth > 12 || s_ModFiles.size() >= 10000) return;
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileW((dirAbs + L"\\*").c_str(), &fd);
+    if (h == INVALID_HANDLE_VALUE) return;
+    do {
+        const std::wstring name = fd.cFileName;
+        if (name == L"." || name == L"..") continue;
+        const std::wstring childRel = rel.empty() ? name : rel + L"\\" + name;
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+            ScanModFolder(dirAbs + L"\\" + name, childRel, depth + 1);
+        } else {
+            s_ModFiles.push_back(ToLowerW(childRel));
+        }
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+}
+
+bool IsModFile(const std::wstring& relLower) {
+    return std::binary_search(s_ModFiles.begin(), s_ModFiles.end(), relLower);
+}
+
+// Reads <game>\mods\<rel> into a new[] buffer. Only decrypted xfbin files ("NUCC") are accepted.
+uint8_t* LoadModFile(const std::wstring& rel, uint32_t* outSize) {
+    *outSize = 0;
+    const std::wstring full = s_GameDir + L"\\mods\\" + rel;
+    HANDLE f = CreateFileW(full.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (f == INVALID_HANDLE_VALUE) return nullptr;
+    LARGE_INTEGER size{};
+    uint8_t* buf = nullptr;
+    if (GetFileSizeEx(f, &size) && size.QuadPart >= 16 && size.QuadPart < (256LL << 20)) {
+        buf = new (std::nothrow) uint8_t[static_cast<size_t>(size.QuadPart)];
+        DWORD got = 0;
+        if (buf && (!ReadFile(f, buf, static_cast<DWORD>(size.QuadPart), &got, nullptr) || got != static_cast<DWORD>(size.QuadPart) ||
+                    std::memcmp(buf, "NUCC", 4) != 0)) {
+            delete[] buf;
+            buf = nullptr;
+        }
+    }
+    CloseHandle(f);
+    if (buf) *outSize = static_cast<uint32_t>(size.QuadPart);
+    return buf;
+}
+
+bool BeginReplace(void* xfb, const char* path) {
+    if (!s_ReplaceEnabled || t_Replace.reader != nullptr) return false;
+    std::wstring rel = ToLowerW(RelativeDumpPath(path));
+    if (!IsModFile(rel)) return false;
+    uint32_t size = 0;
+    uint8_t* data = LoadModFile(rel, &size);
+    if (!data) {
+        LogNetcode("[FileMod] mods\\%ls exists but is not a readable decrypted xfbin (must start with NUCC) -> game's own file used.",
+                   rel.c_str());
+        return false;
+    }
+    t_Replace.reader = reinterpret_cast<uint8_t*>(xfb) + kXfbin_Reader;
+    t_Replace.data   = data;
+    t_Replace.size   = size;
+    s_ActiveReplaces.fetch_add(1, std::memory_order_acq_rel);
+    const uint32_t n = s_ReplacesUsed.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (n <= 200) {
+        LogNetcode("[FileMod] #%u %s -> using mods\\%ls (%u bytes) instead of the game's file.", n, path, rel.c_str(), size);
+    }
+    return true;
+}
+
+void EndReplace() {
+    delete[] t_Replace.data;
+    t_Replace = ThreadReplace{};
+    s_ActiveReplaces.fetch_sub(1, std::memory_order_acq_rel);
+}
+
 bool BeginDump(void* xfb, const char* path) {
     ThreadDump& d = t_Dump;
     if (d.reader != nullptr) return false; // nested parse on this thread: dump only the outer file
@@ -215,6 +320,15 @@ void WriteDumpAt(uint32_t pos, const void* src, uint32_t len) {
 // ---------------------------------------------------------------------------- hooks
 
 uint32_t __fastcall hk_StreamRead(void* reader, void* dst, uint32_t n) {
+    if (s_ActiveReplaces.load(std::memory_order_relaxed) != 0 && t_Replace.reader == reader) {
+        uint32_t* pPos = static_cast<uint32_t*>(reader);
+        const uint32_t pos = *pPos;
+        if (pos >= t_Replace.size || !dst) return 0;
+        const uint32_t cnt = std::min<uint32_t>(n, t_Replace.size - pos);
+        std::memcpy(dst, t_Replace.data + pos, cnt);
+        *pPos = pos + cnt;
+        return cnt;
+    }
     if (s_ActiveDumps.load(std::memory_order_relaxed) == 0 || t_Dump.reader != reader || t_Dump.failed) {
         return oStreamRead(reader, dst, n);
     }
@@ -224,18 +338,28 @@ uint32_t __fastcall hk_StreamRead(void* reader, void* dst, uint32_t n) {
     return got;
 }
 
+int32_t __fastcall hk_StreamEof(void* reader) {
+    if (s_ActiveReplaces.load(std::memory_order_relaxed) != 0 && t_Replace.reader == reader) {
+        return (*static_cast<const uint32_t*>(reader) >= t_Replace.size) ? 1 : 0;
+    }
+    return oStreamEof(reader);
+}
+
 uintptr_t __fastcall hk_XfbinParse(void* xfb, void* src) {
     char path[320];
-    bool dumping = false;
+    bool dumping   = false;
+    bool replacing = false;
     if (xfb && ReadGamePathSeh(xfb, path, sizeof(path))) {
         if (!s_FirstParseLogged.exchange(true, std::memory_order_relaxed)) {
             LogNetcode("[FileDump] Parser hook works (first file seen: %s).", path);
         }
-        if (MatchesFilter(path)) {
+        replacing = BeginReplace(xfb, path);
+        if (!replacing && s_DumpEnabled && MatchesFilter(path)) {
             dumping = BeginDump(xfb, path);
         }
     }
     const uintptr_t rc = oXfbinParse(xfb, src);
+    if (replacing) EndReplace();
     if (dumping) EndDump(path);
     return rc;
 }
@@ -268,25 +392,47 @@ void InstallFileModHooks(int* pInstalledCount, int* pExpectedCount) noexcept {
     s_GameDir = (slash != std::wstring::npos) ? s_GameDir.substr(0, slash) : L".";
 
     LoadDumpFilters();
+    ScanModFolder(s_GameDir + L"\\mods", L"", 0);
+    std::sort(s_ModFiles.begin(), s_ModFiles.end());
+    s_ReplaceEnabled = !s_ModFiles.empty();
+
     if (!s_DumpEnabled) {
         LogNetcode("[FileDump] OFF (no mod_dump_filter.txt next to NSUNSC.exe).");
+    }
+    if (!s_ReplaceEnabled) {
+        LogNetcode("[FileMod] OFF (no files in the mods folder next to NSUNSC.exe).");
+    }
+    if (!s_DumpEnabled && !s_ReplaceEnabled) return;
+
+    if (pExpectedCount) *pExpectedCount += 3;
+    const bool okRead  = InstallOne("Stream::Read (FileDump/FileMod)", kRva_StreamRead, kPrologue_StreamRead, sizeof(kPrologue_StreamRead),
+                                    reinterpret_cast<LPVOID>(&hk_StreamRead), reinterpret_cast<LPVOID*>(&oStreamRead));
+    const bool okEof   = okRead && InstallOne("Stream::IsEof (FileMod)", kRva_StreamEof, kPrologue_StreamEof, sizeof(kPrologue_StreamEof),
+                                              reinterpret_cast<LPVOID>(&hk_StreamEof), reinterpret_cast<LPVOID*>(&oStreamEof));
+    const bool okParse = okEof && InstallOne("nuccXfbin::Parse (FileDump/FileMod)", kRva_XfbinParse, kPrologue_XfbinParse,
+                                             sizeof(kPrologue_XfbinParse), reinterpret_cast<LPVOID>(&hk_XfbinParse),
+                                             reinterpret_cast<LPVOID*>(&oXfbinParse));
+    if (pInstalledCount) *pInstalledCount += (okRead ? 1 : 0) + (okEof ? 1 : 0) + (okParse ? 1 : 0);
+    if (!okParse) {
+        s_DumpEnabled = false;
+        s_ReplaceEnabled = false;
+        LogNetcode("[FileDump] [FileMod] FAILED to install (see errors above) -> both OFF, the game runs unchanged.");
         return;
     }
-
-    std::string list;
-    for (const auto& f : s_DumpFilters) {
-        if (!list.empty()) list += ", ";
-        list += f;
+    if (s_DumpEnabled) {
+        std::string list;
+        for (const auto& f : s_DumpFilters) {
+            if (!list.empty()) list += ", ";
+            list += f;
+        }
+        LogNetcode("[FileDump] ON. Files whose path contains: %s -> saved decrypted to mod_dump\\ when the game loads them.", list.c_str());
     }
-    if (pExpectedCount) *pExpectedCount += 2;
-    const bool okRead  = InstallOne("Stream::Read (FileDump)", kRva_StreamRead, kPrologue_StreamRead, sizeof(kPrologue_StreamRead),
-                                    reinterpret_cast<LPVOID>(&hk_StreamRead), reinterpret_cast<LPVOID*>(&oStreamRead));
-    const bool okParse = okRead && InstallOne("nuccXfbin::Parse (FileDump)", kRva_XfbinParse, kPrologue_XfbinParse,
-                                              sizeof(kPrologue_XfbinParse), reinterpret_cast<LPVOID>(&hk_XfbinParse),
-                                              reinterpret_cast<LPVOID*>(&oXfbinParse));
-    if (pInstalledCount) *pInstalledCount += (okRead ? 1 : 0) + (okParse ? 1 : 0);
-    LogNetcode("[FileDump] %s. Files whose path contains: %s -> saved decrypted to mod_dump\\ when the game loads them.",
-               okParse ? "ON" : "FAILED (see errors above)", list.c_str());
+    if (s_ReplaceEnabled) {
+        LogNetcode("[FileMod] ON: %u file(s) in mods\\ replace the game's copies:", static_cast<unsigned>(s_ModFiles.size()));
+        for (size_t i = 0; i < s_ModFiles.size() && i < 50; ++i) {
+            LogNetcode("[FileMod]   mods\\%ls", s_ModFiles[i].c_str());
+        }
+    }
 }
 
 } // namespace StormInternal
