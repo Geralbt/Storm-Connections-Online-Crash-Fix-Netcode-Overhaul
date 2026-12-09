@@ -1,0 +1,4 @@
+# Files whose path contains one of these lines are saved (decrypted) to the mod_dump folder.
+# Put this file next to NSUNSC.exe. Delete it to switch the dump off.
+2ssk
+OugiFinishParam

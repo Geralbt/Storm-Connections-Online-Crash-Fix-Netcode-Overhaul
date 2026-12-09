@@ -2303,13 +2303,14 @@ void InitializeNetcodeHooks() {
                 ++installedCount;
             }
         }
-        LogNetcode("[LeagueFix] Build 6: InputFix (two opposite directions -> neutral on both PCs, keyboard desync) ON | parallel-group delay agreement ON (broadcast sender checked) | RoundsFix (rounds-to-win = 2 on every PC) ON | RoundFix (get-up rescue) %s | game trace .rdata=[+0x%llX..+0x%llX)",
+        LogNetcode("[LeagueFix] Build 7: FileDump (see [FileDump]) | InputFix (two opposite directions -> neutral on both PCs, keyboard desync) ON | parallel-group delay agreement ON (broadcast sender checked) | RoundsFix (rounds-to-win = 2 on every PC) ON | RoundFix (get-up rescue) %s | game trace .rdata=[+0x%llX..+0x%llX)",
                    oBetweenRoundLoserAct ? "ON" : "OFF (hook failed)",
                    static_cast<unsigned long long>(s_RdataBegin ? s_RdataBegin - g_BaseAddress : 0),
                    static_cast<unsigned long long>(s_RdataEnd ? s_RdataEnd - g_BaseAddress : 0));
     }
 
     InstallLobbyWaitDeadlockHooks(&installedCount, &expectedCount);
+    InstallFileModHooks(&installedCount, &expectedCount);
     LogNetcode("[Init] %d/%d .pdata-verified hooks active.", installedCount, expectedCount);
     ApplyProcessGamingBoost();
     ApplyWifiGamingLowLatencyMode(true);

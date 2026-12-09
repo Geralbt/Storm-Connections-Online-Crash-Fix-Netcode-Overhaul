@@ -317,6 +317,8 @@ void __fastcall hk_CtrlBattleSync(void* pBattleBase);
 
 // Module 6: Endless / Custom Match Lobby WaitDialog Deadlock Fix (crash_fixes.cpp)
 void InstallLobbyWaitDeadlockHooks(int* pInstalledCount, int* pExpectedCount) noexcept;
+// [FileDump] (file_mods.cpp): saves decrypted .xfbin files listed in mod_dump_filter.txt to mod_dump\.
+void InstallFileModHooks(int* pInstalledCount, int* pExpectedCount) noexcept;
 void ResetLobbyWaitDeadlockState() noexcept;
 
 } // namespace StormInternal
