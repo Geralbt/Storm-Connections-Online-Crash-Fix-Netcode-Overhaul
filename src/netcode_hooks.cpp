@@ -1596,7 +1596,89 @@ void* __fastcall hk_UiInvoke(void* pThis, const char* key, void* arg, const char
     return oUiInvoke(pThis, key, arg, method);
 }
 
+// ============================================================================
+// [RoundsFix] Rounds-to-win must be valid and IDENTICAL on every PC of a fight.
+// battle+0x131D30 ("wins needed") is copied at battle setup from settings+0xA98. Ranked / casual / event lobbies
+// write 2 there and the league / tournament lobby states copy their room value, but the custom lobby
+// (ccNetEndlessMatchLobbyState_New), which is also what runs the league rule, never writes it: every PC keeps the
+// value of the last mode it played. 9 Dec logs: host Geralbt need=2, client EarlGrey need=-1. Consequences:
+//   - need <= 0: +0x63FA30 (signed compare) never gives the round loser BETWEEN_ROUND_LOSER and the match-over
+//     check +0x951930 (unsigned compare) never fires -> loser lies forever / match never ends;
+//   - different values on the battlers: the on-KO handler +0x66AFF0 takes a different branch on each PC
+//     -> "IsDeviate" coercion -> both players dropped at the first KO (host-group disconnect of 9 Dec 03:22).
+// Fix: in the custom lobby set the setting to 2 (best of 3: the game's start-up default and the ranked value),
+// and before every CtrlBattleSync tick of an online battle normalise the battle value the same way, so it is
+// already identical on every PC before the first KO can read it.
+// ============================================================================
+constexpr uintptr_t kRva_GameSettingsPtr  = 0x21C9460; // settings object: +0xA98 rounds-to-win for the next battle
+constexpr size_t    kSettings_RoundsToWin = 0xA98;
+constexpr size_t    kBattle_RoundsToWin   = 0x131D30;
+constexpr int32_t   kOnlineRoundsToWin    = 2;
+
+std::atomic<bool> s_CustomLobbySeen{false};
+const void*       s_RoundsLastBattle    = nullptr;   // CtrlBattleSync thread only (log once per battle object/value)
+int32_t           s_RoundsLastLoggedOld = INT32_MIN;
+
+bool ReadGlobalObjI32Seh(uintptr_t ptrRva, size_t off, uint8_t** objOut, int32_t* valOut) noexcept {
+    *objOut = nullptr;
+    __try {
+        uint8_t* obj = *reinterpret_cast<uint8_t* const*>(g_BaseAddress + ptrRva);
+        if (!obj) return false;
+        *valOut = *reinterpret_cast<const int32_t*>(obj + off);
+        *objOut = obj;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+bool WriteObjI32Seh(uint8_t* obj, size_t off, int32_t value) noexcept {
+    __try {
+        *reinterpret_cast<int32_t*>(obj + off) = value;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+// Before every CtrlBattleSync tick of an online battle (pSync present).
+void EnforceBattleRoundsToWin() noexcept {
+    if (!g_BaseAddress) return;
+    uint8_t* battle = nullptr;
+    int32_t  need   = 0;
+    if (!ReadGlobalObjI32Seh(kRva_BattleGlobalPtr, kBattle_RoundsToWin, &battle, &need)) return;
+    const bool invalid  = (need <= 0);
+    const bool mismatch = s_CustomLobbySeen.load(std::memory_order_acquire) && need != kOnlineRoundsToWin;
+    if (!invalid && !mismatch) return;
+    if (!WriteObjI32Seh(battle, kBattle_RoundsToWin, kOnlineRoundsToWin)) return;
+    if (battle != s_RoundsLastBattle || need != s_RoundsLastLoggedOld) {
+        s_RoundsLastBattle    = battle;
+        s_RoundsLastLoggedOld = need;
+        LogNetcode("[RoundsFix] Battle rounds-to-win was %d on this PC (%s) -> %d, identical on every PC of the fight.",
+                   need, invalid ? "invalid: loser would stay down and the match would never end"
+                                 : "left over from another mode: would desync against the other battler",
+                   kOnlineRoundsToWin);
+    }
+    uint8_t* settings = nullptr;
+    int32_t  rounds   = 0;
+    if (ReadGlobalObjI32Seh(kRva_GameSettingsPtr, kSettings_RoundsToWin, &settings, &rounds) && rounds != kOnlineRoundsToWin) {
+        WriteObjI32Seh(settings, kSettings_RoundsToWin, kOnlineRoundsToWin);
+    }
+}
+
 } // namespace
+
+void NormalizeLobbyRoundsSetting() noexcept {
+    if (!g_BaseAddress) return;
+    s_CustomLobbySeen.store(true, std::memory_order_release);
+    uint8_t* settings = nullptr;
+    int32_t  rounds   = 0;
+    if (!ReadGlobalObjI32Seh(kRva_GameSettingsPtr, kSettings_RoundsToWin, &settings, &rounds) || rounds == kOnlineRoundsToWin) return;
+    if (WriteObjI32Seh(settings, kSettings_RoundsToWin, kOnlineRoundsToWin)) {
+        LogNetcode("[RoundsFix] Custom/league lobby: rounds-to-win setting was %d on this PC (left over from the previous mode) -> %d.",
+                   rounds, kOnlineRoundsToWin);
+    }
+}
 
 void __fastcall hk_CtrlBattleSync(void* pBattleBase) {
     if (!pBattleBase) {
@@ -1646,6 +1728,9 @@ void __fastcall hk_CtrlBattleSync(void* pBattleBase) {
         s_RealModalStallFrames = 0;
     }
 
+    if (pSync && GameTraceOnline()) {
+        EnforceBattleRoundsToWin();   // online battles only, before the simulation step of this tick
+    }
     oCtrlBattleSync(pBattleBase);
     P2PDiagTick(pSync);
     RoundDiagTick();
@@ -2209,7 +2294,7 @@ void InitializeNetcodeHooks() {
                 ++installedCount;
             }
         }
-        LogNetcode("[LeagueFix] Build 3: parallel-group delay agreement ON | RoundFix (between-round get-up rescue) %s | game trace .rdata=[+0x%llX..+0x%llX)",
+        LogNetcode("[LeagueFix] Build 4: parallel-group delay agreement ON | RoundsFix (rounds-to-win = 2 on every PC) ON | RoundFix (get-up rescue) %s | game trace .rdata=[+0x%llX..+0x%llX)",
                    oBetweenRoundLoserAct ? "ON" : "OFF (hook failed)",
                    static_cast<unsigned long long>(s_RdataBegin ? s_RdataBegin - g_BaseAddress : 0),
                    static_cast<unsigned long long>(s_RdataEnd ? s_RdataEnd - g_BaseAddress : 0));

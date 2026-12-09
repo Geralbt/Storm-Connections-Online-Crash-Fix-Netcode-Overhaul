@@ -346,6 +346,7 @@ void SafeCloseLeakedWaitDialog(void* pLobby) noexcept {
 void __fastcall hk_EndlessLobbyUpdate(void* pLobbyState) {
     if (!oEndlessLobbyUpdate) return;
     oEndlessLobbyUpdate(pLobbyState);
+    NormalizeLobbyRoundsSetting();
 
     if (!pLobbyState) return;
 
