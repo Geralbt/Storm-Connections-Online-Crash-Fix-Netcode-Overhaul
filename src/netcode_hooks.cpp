@@ -663,9 +663,12 @@ constexpr uint32_t kGameTraceEvery      = 500;    // afterwards 1 of every N hit
 constexpr uint32_t kGameTraceMaxLines   = 12000;  // per game session
 constexpr uint32_t kGameTracePerSecond  = 120;    // protects the 256-line log ring from bursts
 
+constexpr uint32_t kGameTraceBurstKey   = 60;     // burst for round/battle-begin messages
+
 struct GameTraceSlot {
     std::atomic<uintptr_t> key{0};
     std::atomic<uint32_t>  hits{0};
+    std::atomic<uint8_t>   verdict{0};   // 0 = unclassified, 1 = normal, 2 = muted (per-frame spam), 3 = key message
 };
 GameTraceSlot          s_GameTraceSlots[kGameTraceSlots];
 std::atomic<uint32_t>  s_GameTraceLines{0};
@@ -694,8 +697,7 @@ bool GameTraceOnline() noexcept {
     return pNetMgr && *reinterpret_cast<const void* const*>(pNetMgr + 0xF8) != nullptr;
 }
 
-// Returns the 1-based hit count of this key (format string / method name pointer).
-uint32_t GameTraceHit(uintptr_t key) noexcept {
+GameTraceSlot* GameTraceSlotFor(uintptr_t key) noexcept {
     const size_t h = static_cast<size_t>(((key >> 2) * 0x9E3779B97F4A7C15ULL) >> 52);
     for (size_t i = 0; i < 32; ++i) {
         GameTraceSlot& s = s_GameTraceSlots[(h + i) & (kGameTraceSlots - 1)];
@@ -705,14 +707,20 @@ uint32_t GameTraceHit(uintptr_t key) noexcept {
             cur = s.key.compare_exchange_strong(expected, key, std::memory_order_acq_rel) ? key : expected;
         }
         if (cur == key) {
-            return s.hits.fetch_add(1, std::memory_order_relaxed) + 1;
+            return &s;
         }
     }
-    return 0xFFFFFFFFu; // table saturated: treat as extremely frequent
+    return nullptr; // table saturated
 }
 
-bool GameTraceAdmit(uint32_t hit) noexcept {
-    if (hit > kGameTraceBurst && (hit % kGameTraceEvery) != 0) return false;
+// Returns the 1-based hit count of this key (format string / method name pointer).
+uint32_t GameTraceHit(uintptr_t key) noexcept {
+    GameTraceSlot* s = GameTraceSlotFor(key);
+    return s ? s->hits.fetch_add(1, std::memory_order_relaxed) + 1 : 0xFFFFFFFFu; // saturated: treat as very frequent
+}
+
+bool GameTraceAdmit(uint32_t hit, uint32_t burst = kGameTraceBurst) noexcept {
+    if (hit > burst && (hit % kGameTraceEvery) != 0) return false;
     const uint64_t sec = GetTickCount64() / 1000ULL;
     uint64_t prev = s_GameTraceSecond.load(std::memory_order_relaxed);
     if (prev != sec && s_GameTraceSecond.compare_exchange_strong(prev, sec, std::memory_order_relaxed)) {
@@ -886,11 +894,37 @@ void SanitizeTraceLine(char* s) noexcept {
     while (len > 0 && s[len - 1] == ' ') s[--len] = '\0';
 }
 
+// 2 = per-frame spam that pushed useful lines out of the log, 3 = round / battle-begin messages
+// (the burst of 6 hid the round-2 begin lines in the previous build), 1 = everything else.
+uint8_t ClassifyTraceFormat(const char* fmt) noexcept {
+    char f[168];
+    if (!TryCopyCString(f, sizeof(f), fmt) || f[0] == '\0') return 1;
+    static const char* const kMuted[] = { "CheckSum", "Check Sum", "UDP Reveice", "Remain Size", "frame deviate",
+                                          "IsMemberConnected", "LimitPosition", "SkillPosition", "skillHandle", "TEX:",
+                                          "OpenerLoad", "DuelLoader", "AccessoryLoader", "parsing sim:", "Successfully apply" };
+    for (const char* k : kMuted) {
+        if (std::strstr(f, k)) return 2;
+    }
+    static const char* const kKey[] = { "Begin", "Round", "ROUND", "Winner", "Judge", "TimeUp", "TimeOver", "Draw",
+                                        "Result", "Coercion", "BattleState", "DEAD", "Dead" };
+    for (const char* k : kKey) {
+        if (std::strstr(f, k)) return 3;
+    }
+    return 1;
+}
+
 void hk_GameDebugPrintf(const char* fmt, ...) {
     const uintptr_t f = reinterpret_cast<uintptr_t>(fmt);
     if (f < s_RdataBegin || f >= s_RdataEnd || !GameTraceOnline()) return;
-    const uint32_t hit = GameTraceHit(f);
-    if (!GameTraceAdmit(hit)) return;
+    GameTraceSlot* const slot = GameTraceSlotFor(f);
+    const uint32_t hit = slot ? slot->hits.fetch_add(1, std::memory_order_relaxed) + 1 : 0xFFFFFFFFu;
+    uint8_t verdict = slot ? slot->verdict.load(std::memory_order_acquire) : 1;
+    if (verdict == 0) {
+        verdict = ClassifyTraceFormat(fmt);
+        slot->verdict.store(verdict, std::memory_order_release);
+    }
+    if (verdict == 2) return;
+    if (!GameTraceAdmit(hit, (verdict == 3) ? kGameTraceBurstKey : kGameTraceBurst)) return;
 
     char buf[640];
     va_list ap;
@@ -910,12 +944,545 @@ void hk_GameDebugPrintf(const char* fmt, ...) {
     }
 }
 
+// ============================================================================
+// [RoundFix] Between-round "round loser stays down" rescue  +  [RoundDiag] diagnostics.
+//
+// Vanilla flow: ccSceneFreeBattleNextRound::CtrlState (+0x6B4220), on state 4 -> 5, calls +0x63FA30 which
+// gives the round loser PL_ACT_BETWEEN_ROUND_LOSER (0xD2). That action (+0x63F4B0) starts the get-up through
+// the PL_ACT_DMG_DOWN2NUT handler, which plays animation 8 WITHOUT checking that it actually started
+// (+0x9DA0EC; the sibling DOWN_AGAIN handler does check and falls back to neutral). The 0xD2 update step
+// only reacts to animation 8 (wait, then play 0x4A) and animation 0x4A (mark ready, return to neutral).
+// With any other animation it does nothing, forever: the loser keeps lying through the next round and the
+// round can only end by time-up. Both league logs of the 9 Dec session show exactly that, identically on
+// both PCs (no desync: the between-round scene ran the same tick counts on both machines).
+//
+// Fix. Every decision reads simulation state only and runs inside simulation tasks, so all peers that run
+// this DLL take the same decision on the same frame (lockstep-safe). Active only in online sessions.
+//  1) PL_ACT_BETWEEN_ROUND_LOSER update: if the get-up animation is neither 8 nor 0x4A for 20 frames
+//     (or animation 8 never ends within 240 frames), finish the action exactly like vanilla's 0x4A branch
+//     (ready flag, return to neutral, opponent ready). If return-to-neutral is refused, force PL_ACT_NUT.
+//  2) NextRound state 6 -> 7 and scene end: a team leader that is still in a lying / dead action gets
+//     BETWEEN_ROUND_LOSER (so 1) can finish its get-up); at scene end a leader stuck in 0xD2 without any
+//     get-up animation is finished directly.
+// Diagnostics: leader action snapshots at every NextRound transition and every second for 30 s after it,
+// the last leader action changes before the scene, and every leader action change (with caller RVA)
+// from the scene start until 30 s into the next round.
+// ============================================================================
+constexpr uintptr_t kRva_BattleGlobalPtr      = 0x21D74C8; // battle object: +0x2B8 round result, +0x131D28 wins, +0x131D30 wins needed
+constexpr uintptr_t kRva_GetTeamLeader        = 0x0AD8880; // ccPlayer* (int team): member 0 of team 0/1
+constexpr uintptr_t kRva_MarkRoundReady       = 0x09CCC10; // void (ccPlayer*): [+0xE90] = 1 unless [+0xF34]
+constexpr uintptr_t kRva_BetweenRoundLoserAct = 0x063F4B0; // CtrlAct PL_ACT_BETWEEN_ROUND_LOSER (ccPlayer*, phase 0/1/2)
+constexpr uintptr_t kRva_ChangeActionCore     = 0x09E7C50; // int (ccPlayer*, action, force, flag): queues [+0xEAC]
+
+constexpr uint8_t kPrologue_BetweenRoundLoserAct[] = { 0x48, 0x89, 0x5C, 0x24, 0x08, 0x57, 0x48, 0x83, 0xEC, 0x30, 0x8B, 0xFA, 0x48, 0x8B, 0xD9 };
+constexpr uint8_t kPrologue_ChangeActionCore[]     = { 0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x6C, 0x24, 0x10, 0x48, 0x89, 0x74, 0x24, 0x18, 0x48 };
+
+// ccPlayer fields / vtable slots (NSUNSC.exe v1.71)
+constexpr size_t kChr_Team        = 0xE60;
+constexpr size_t kChr_ActE64      = 0xE64;
+constexpr size_t kChr_RoundReady  = 0xE90;
+constexpr size_t kChr_ActCur      = 0xEA4;
+constexpr size_t kChr_ActPrev     = 0xEA8;
+constexpr size_t kChr_ActNext     = 0xEAC;
+constexpr size_t kChr_ActPending  = 0xEC0;
+constexpr size_t kChr_ReadyBlock  = 0xF34;
+constexpr size_t kChr_AnimCtrl    = 0x208;
+constexpr size_t kAnimCtrl_Id     = 0x2C;
+constexpr size_t kVt_GetOpponent     = 0xDC0;
+constexpr size_t kVt_SetAction       = 0xDE0;
+constexpr size_t kVt_ReturnToNeutral = 0xDE8;
+constexpr size_t kVt_ChangeAction    = 0xE18;
+
+constexpr int32_t kAct_Neutral           = 0x01;
+constexpr int32_t kAct_BetweenRoundLoser = 0xD2;
+constexpr int32_t kAnim_GetUp            = 0x08;
+constexpr int32_t kAnim_Neutral          = 0x4A;
+
+constexpr uint32_t kBrlStuckOtherFrames = 20;   // get-up animation never started
+constexpr uint32_t kBrlStuckGetUpFrames = 240;  // get-up animation never ends (normal get-up is far shorter)
+constexpr uint32_t kBrlMaxForcedFinish  = 3;
+
+using fnGetTeamLeader_t    = void* (__fastcall*)(int32_t team);
+using fnChrVoid_t          = void (__fastcall*)(void* ch);
+using fnChrGetChr_t        = void* (__fastcall*)(void* ch);
+using fnChrSetAction_t     = int32_t (__fastcall*)(void* ch, int32_t action);
+using fnCtrlAct_t          = void (__fastcall*)(void* ch, int32_t phase);
+using fnChangeActionCore_t = int32_t (__fastcall*)(void* ch, int32_t action, int32_t force, int32_t flag);
+
+fnCtrlAct_t          oBetweenRoundLoserAct = nullptr;
+fnChangeActionCore_t oChangeActionCore     = nullptr;
+
+struct ChrSnap {
+    int32_t team;
+    int32_t cur;
+    int32_t prev;
+    int32_t next;
+    int32_t pend;
+    int32_t e64;
+    int32_t anim;
+    int32_t ready;
+    int32_t block;
+};
+
+bool ReadI32Safe(const void* base, size_t off, int32_t* out) noexcept {
+    if (reinterpret_cast<uintptr_t>(base) < 0x10000) return false;
+    __try {
+        *out = *reinterpret_cast<const int32_t*>(static_cast<const uint8_t*>(base) + off);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+bool ReadChrSnap(const void* ch, ChrSnap* s) noexcept {
+    if (reinterpret_cast<uintptr_t>(ch) < 0x10000) return false;
+    __try {
+        const auto* b = static_cast<const uint8_t*>(ch);
+        s->team  = *reinterpret_cast<const int32_t*>(b + kChr_Team);
+        s->cur   = *reinterpret_cast<const int32_t*>(b + kChr_ActCur);
+        s->prev  = *reinterpret_cast<const int32_t*>(b + kChr_ActPrev);
+        s->next  = *reinterpret_cast<const int32_t*>(b + kChr_ActNext);
+        s->pend  = *reinterpret_cast<const int32_t*>(b + kChr_ActPending);
+        s->e64   = *reinterpret_cast<const int32_t*>(b + kChr_ActE64);
+        s->ready = *reinterpret_cast<const int32_t*>(b + kChr_RoundReady);
+        s->block = *reinterpret_cast<const int32_t*>(b + kChr_ReadyBlock);
+        const uint8_t* anim = *reinterpret_cast<const uint8_t* const*>(b + kChr_AnimCtrl);
+        s->anim = anim ? *reinterpret_cast<const int32_t*>(anim + kAnimCtrl_Id) : kAnim_Neutral; // same fallback as +0x9A2860
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+void* LeaderOf(int32_t team) noexcept {
+    if (!g_BaseAddress || team < 0 || team > 1) return nullptr;
+    __try {
+        return reinterpret_cast<fnGetTeamLeader_t>(g_BaseAddress + kRva_GetTeamLeader)(team);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return nullptr;
+    }
+}
+
+int32_t LeaderTeamOf(const void* ch) noexcept {
+    if (!ch) return -1;
+    if (ch == LeaderOf(0)) return 0;
+    if (ch == LeaderOf(1)) return 1;
+    return -1;
+}
+
+int32_t CurrentSimFrame() noexcept {
+    if (!g_BaseAddress) return -1;
+    __try {
+        const auto* pSync = *reinterpret_cast<const ccNetFreeBattleSync* const*>(g_BaseAddress + StormRva::kGlobalNetFreeBattleSyncPtr);
+        if (!pSync || !pSync->m_bIsStarted || !pSync->m_pInputBuffer) return -1;
+        return pSync->m_pInputBuffer->m_currentSyncFrame;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return -1;
+    }
+}
+
+struct BattleRoundSnap {
+    int32_t result;
+    int32_t flags;
+    int32_t wins0;
+    int32_t wins1;
+    int32_t need;
+};
+
+bool ReadBattleRoundSnap(BattleRoundSnap* s) noexcept {
+    if (!g_BaseAddress) return false;
+    __try {
+        const uint8_t* bt = *reinterpret_cast<const uint8_t* const*>(g_BaseAddress + kRva_BattleGlobalPtr);
+        if (!bt) return false;
+        s->result = *reinterpret_cast<const int32_t*>(bt + 0x2B8);
+        s->flags  = *reinterpret_cast<const int32_t*>(bt + 0x2C0);
+        s->wins0  = *reinterpret_cast<const int32_t*>(bt + 0x131D28);
+        s->wins1  = *reinterpret_cast<const int32_t*>(bt + 0x131D2C);
+        s->need   = *reinterpret_cast<const int32_t*>(bt + 0x131D30);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+const char* ActName(int32_t a) noexcept {
+    switch (a) {
+        case 0x00: return "NONE";
+        case 0x01: return "NUT";
+        case 0x02: return "RUN";
+        case 0x03: return "RUN_STOP";
+        case 0x04: return "JMP_V";
+        case 0x05: return "JMP_F";
+        case 0x06: return "FALL";
+        case 0x08: return "LAND";
+        case 0x18: return "DMG_NORMAL";
+        case 0x19: return "DMG_SMASH_UP";
+        case 0x1A: return "DMG_SMASH_DOWN";
+        case 0x1B: return "DMG_SMASH_DOWN_BOUND";
+        case 0x1C: return "DMG_SMASH_SIDE";
+        case 0x1D: return "DMG_TO_DOWN";
+        case 0x1E: return "DMG_TO_DOWN_SLOW";
+        case 0x1F: return "DMG_DOWN_TO_DOWN";
+        case 0x20: return "DMG_DOWN_LP";
+        case 0x21: return "DMG_DOWN2NUT";
+        case 0x22: return "DMG_DOWN_AGAIN";
+        case 0x23: return "DMG_AIR_TO_FALL";
+        case 0x24: return "DMG_AIR_TO_DOWN";
+        case 0x25: return "DMG_RISE";
+        case 0x28: return "DMG_FALL_BACK";
+        case 0x29: return "DMG_FALL_BACK_INVINCIBLE";
+        case 0x2A: return "DMG_FALL_FRONT";
+        case 0x2B: return "DMG_CRASH_GROUND";
+        case 0x2C: return "DMG_CRASH_WALL";
+        case 0x2D: return "DMG_RESTRAINT";
+        case 0x48: return "THROW_BEGIN";
+        case 0x4F: return "DIRECTION_ATK";
+        case 0x50: return "DIRECTION_DMG";
+        case 0x5C: return "WIN";
+        case 0x5D: return "LOSE";
+        case 0x60: return "DO_NOTHING";
+        case 0x67: return "BTL_BEFORE_LEADER";
+        case 0x68: return "BTL_BEFORE_LEADER_DASH";
+        case 0x69: return "DEAD_DUEL";
+        case 0x6A: return "DEAD_DUEL_SMASH";
+        case 0x6B: return "DEAD_DUEL_DOWN";
+        case 0x6C: return "DEAD_DUEL_AIR";
+        case 0x73: return "DODGE_WARP_GROUP";
+        case 0xD1: return "BETWEEN_ROUND_WINNER";
+        case 0xD2: return "BETWEEN_ROUND_LOSER";
+        case 0xD3: return "SUP_SLEEP";
+        case 0xE7: return "BTL_BEFORE_SUPPORT";
+        case 0xE8: return "PARTNER_DOWN";
+        default:   return "?";
+    }
+}
+
+// Actions in which a leader lies on the ground (or is dead). None of them is legitimate once the
+// between-round scene has refilled HP and is about to start the next round.
+bool IsLyingAction(int32_t a) noexcept {
+    switch (a) {
+        case 0x1A: case 0x1B: case 0x1D: case 0x1E: case 0x1F: case 0x20: case 0x22: case 0x24:
+        case 0x28: case 0x29: case 0x2A: case 0x2B: case 0x2C: case 0x50: case 0x5D:
+        case 0x69: case 0x6A: case 0x6B: case 0x6C:
+            return true;
+        default:
+            return false;
+    }
+}
+
+std::atomic<uint32_t> s_RoundDiagLines{0};
+constexpr uint32_t    kRoundDiagMaxLines = 3000;
+std::atomic<int32_t>  s_RoundWatchPhase{0};        // 0 idle, 1 between-round scene running, 2 next round started
+std::atomic<uint32_t> s_PostWatchCalls{0};         // CtrlBattleSync ticks since the next round started
+std::atomic<uint32_t> s_SceneWatchCalls{0};        // CtrlBattleSync ticks since the between-round scene started
+uint32_t              s_PostWatchLastLogged = 0;   // CtrlBattleSync thread only
+constexpr uint32_t    kPostWatchTicks       = 1800; // ~30 s
+constexpr uint32_t    kPostWatchEvery       = 60;   // ~1 s
+
+bool RoundDiagAdmit() noexcept {
+    return s_RoundDiagLines.fetch_add(1, std::memory_order_relaxed) < kRoundDiagMaxLines;
+}
+
+void FormatLeader(char* out, size_t cap, int32_t team) noexcept {
+    ChrSnap s{};
+    void* ch = LeaderOf(team);
+    if (!ch || !ReadChrSnap(ch, &s)) {
+        std::snprintf(out, cap, "L%d[none]", team);
+        return;
+    }
+    std::snprintf(out, cap, "L%d[%s(0x%X) next=0x%X pend=%d prev=0x%X e64=0x%X anim=0x%X rdy=%d blk=%d]",
+                  team, ActName(s.cur), s.cur, s.next, s.pend, s.prev, s.e64, s.anim, s.ready, s.block);
+}
+
+void LogLeaders(const char* tag) noexcept {
+    if (!RoundDiagAdmit()) return;
+    char a[200];
+    char b[200];
+    FormatLeader(a, sizeof(a), 0);
+    FormatLeader(b, sizeof(b), 1);
+    LogNetcode("[RoundDiag] f=%d %s: %s %s", CurrentSimFrame(), tag, a, b);
+}
+
+// --- leader action change history (ChangeAction core hook) ---
+struct LeaderActEvt {
+    int32_t  frame;
+    int32_t  team;
+    int32_t  req;
+    int32_t  cur;
+    int32_t  force;
+    int32_t  rc;
+    uint32_t callerRva;
+};
+constexpr uint32_t kActRingSize = 64;
+LeaderActEvt s_ActRing[kActRingSize] = {};
+uint32_t     s_ActRingCount          = 0;
+LeaderActEvt s_ActLastLogged[2]      = {};
+uint32_t     s_ActRepeat[2]          = {};
+SRWLOCK      s_ActRingLock           = SRWLOCK_INIT;
+
+void LogLeaderActEvt(const LeaderActEvt& e, const char* suffix) noexcept {
+    LogNetcode("[RoundDiag] f=%d L%d action %s(0x%X) -> %s(0x%X) force=%d rc=%d caller=+0x%X%s",
+               e.frame, e.team, ActName(e.cur), e.cur, ActName(e.req), e.req, e.force, e.rc, e.callerRva, suffix);
+}
+
+void RecordLeaderAction(void* ch, int32_t req, int32_t curBefore, int32_t force, int32_t rc, uintptr_t caller) noexcept {
+    const int32_t team = LeaderTeamOf(ch);
+    if (team < 0) return;
+    LeaderActEvt e{};
+    e.frame     = CurrentSimFrame();
+    e.team      = team;
+    e.req       = req;
+    e.cur       = curBefore;
+    e.force     = force;
+    e.rc        = rc;
+    e.callerRva = static_cast<uint32_t>((caller >= g_BaseAddress) ? caller - g_BaseAddress : 0);
+    const bool live = s_RoundWatchPhase.load(std::memory_order_acquire) != 0;
+    bool     logIt   = false;
+    uint32_t repeats = 0;
+    AcquireSRWLockExclusive(&s_ActRingLock);
+    s_ActRing[s_ActRingCount % kActRingSize] = e;
+    ++s_ActRingCount;
+    if (live) {
+        LeaderActEvt& last = s_ActLastLogged[team];
+        if (last.req == e.req && last.cur == e.cur && last.callerRva == e.callerRva && last.rc == e.rc) {
+            repeats = ++s_ActRepeat[team];          // same request every frame: log 1 of 60
+            logIt   = (repeats % 60u) == 0u;
+        } else {
+            last              = e;
+            s_ActRepeat[team] = 0;
+            logIt             = true;
+        }
+    }
+    ReleaseSRWLockExclusive(&s_ActRingLock);
+    if (logIt && RoundDiagAdmit()) {
+        LogLeaderActEvt(e, repeats ? "  (repeated every frame)" : "");
+    }
+}
+
+void DumpLeaderActionHistory() noexcept {
+    LeaderActEvt copy[kActRingSize];
+    AcquireSRWLockExclusive(&s_ActRingLock);
+    const uint32_t count = s_ActRingCount;
+    std::memcpy(copy, s_ActRing, sizeof(copy));
+    s_ActRingCount = 0;
+    std::memset(s_ActLastLogged, 0, sizeof(s_ActLastLogged));
+    std::memset(s_ActRepeat, 0, sizeof(s_ActRepeat));
+    ReleaseSRWLockExclusive(&s_ActRingLock);
+    const uint32_t n = (count < kActRingSize) ? count : kActRingSize;
+    if (!RoundDiagAdmit()) return;
+    LogNetcode("[RoundDiag] Last %u leader action changes before the between-round scene:", n);
+    for (uint32_t i = count - n; i < count; ++i) {
+        if (!RoundDiagAdmit()) break;
+        LogLeaderActEvt(copy[i % kActRingSize], "  (history)");
+    }
+}
+
+int32_t __fastcall hk_ChangeActionCore(void* ch, int32_t action, int32_t force, int32_t flag) {
+    const uintptr_t caller = reinterpret_cast<uintptr_t>(_ReturnAddress());
+    int32_t curBefore = -1;
+    ReadI32Safe(ch, kChr_ActCur, &curBefore);
+    const int32_t rc = oChangeActionCore(ch, action, force, flag);
+    if (GameTraceOnline()) {
+        RecordLeaderAction(ch, action, curBefore, force, rc, caller);
+    }
+    return rc;
+}
+
+// --- forced transitions (all calls are the game's own functions, as vanilla calls them) ---
+bool ForceFinishBetweenRoundLoserSeh(void* ch) noexcept {
+    __try {
+        const uintptr_t* vt = *reinterpret_cast<const uintptr_t* const*>(ch);
+        const auto markReady = reinterpret_cast<fnChrVoid_t>(g_BaseAddress + kRva_MarkRoundReady);
+        markReady(ch);
+        reinterpret_cast<fnChrVoid_t>(vt[kVt_ReturnToNeutral / sizeof(uintptr_t)])(ch);
+        void* opp = reinterpret_cast<fnChrGetChr_t>(vt[kVt_GetOpponent / sizeof(uintptr_t)])(ch);
+        if (opp) markReady(opp);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+bool ForceActionSeh(void* ch, int32_t action, bool viaSetAction, int32_t* rcOut) noexcept {
+    *rcOut = 0;
+    __try {
+        const uintptr_t* vt = *reinterpret_cast<const uintptr_t* const*>(ch);
+        if (viaSetAction) {
+            *rcOut = reinterpret_cast<fnChrSetAction_t>(vt[kVt_SetAction / sizeof(uintptr_t)])(ch, action);
+        } else {
+            *rcOut = reinterpret_cast<fnChangeActionCore_t>(vt[kVt_ChangeAction / sizeof(uintptr_t)])(ch, action, 1, 0);
+        }
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+bool HasQueuedActionOtherThan(const ChrSnap& s, int32_t action) noexcept {
+    return s.pend != 0 && s.next != action;
+}
+
+void FinishStuckLoser(void* ch, const ChrSnap& s, const char* why, uint32_t frames) noexcept {
+    LogNetcode("[RoundFix] f=%d L%d stuck in BETWEEN_ROUND_LOSER (%s, anim=0x%X for %u f) -> finishing it like vanilla (ready + return to neutral).",
+               CurrentSimFrame(), s.team, why, s.anim, frames);
+    const bool ok = ForceFinishBetweenRoundLoserSeh(ch);
+    ChrSnap a{};
+    if (ReadChrSnap(ch, &a) && a.cur == kAct_BetweenRoundLoser && !HasQueuedActionOtherThan(a, kAct_BetweenRoundLoser)) {
+        int32_t rc = 0;
+        ForceActionSeh(ch, kAct_Neutral, false, &rc);
+        LogNetcode("[RoundFix] L%d return-to-neutral %s -> forced PL_ACT_NUT via ChangeAction (rc=%d).",
+                   s.team, ok ? "was refused" : "faulted", rc);
+    }
+}
+
+struct BrlTrack {
+    void*    ch;
+    uint32_t framesGetUp;
+    uint32_t framesOther;
+    uint32_t forced;
+};
+BrlTrack s_Brl[8]     = {};
+uint32_t s_BrlNext    = 0;
+SRWLOCK  s_BrlLock    = SRWLOCK_INIT;
+
+BrlTrack* BrlFindLocked(void* ch, bool create) noexcept {
+    for (BrlTrack& t : s_Brl) {
+        if (t.ch == ch) return &t;
+    }
+    if (!create) return nullptr;
+    for (BrlTrack& t : s_Brl) {
+        if (t.ch == nullptr) {
+            t = BrlTrack{ ch, 0, 0, 0 };
+            return &t;
+        }
+    }
+    BrlTrack& t = s_Brl[s_BrlNext++ % 8u];
+    t = BrlTrack{ ch, 0, 0, 0 };
+    return &t;
+}
+
+void __fastcall hk_BetweenRoundLoserAct(void* ch, int32_t phase) {
+    oBetweenRoundLoserAct(ch, phase);
+    if (!GameTraceOnline()) return;
+    ChrSnap s{};
+    if (!ReadChrSnap(ch, &s)) return;
+
+    if (phase == 0 || phase == 2) {
+        AcquireSRWLockExclusive(&s_BrlLock);
+        if (BrlTrack* t = BrlFindLocked(ch, phase == 0)) {
+            *t = (phase == 0) ? BrlTrack{ ch, 0, 0, 0 } : BrlTrack{};
+        }
+        ReleaseSRWLockExclusive(&s_BrlLock);
+        if (RoundDiagAdmit()) {
+            LogNetcode("[RoundDiag] f=%d L%d BETWEEN_ROUND_LOSER %s: anim=0x%X cur=0x%X next=0x%X pend=%d rdy=%d",
+                       CurrentSimFrame(), s.team, (phase == 0) ? "enter (get-up should start: anim 8)" : "exit",
+                       s.anim, s.cur, s.next, s.pend, s.ready);
+        }
+        return;
+    }
+    if (phase != 1 || s.cur != kAct_BetweenRoundLoser || HasQueuedActionOtherThan(s, kAct_BetweenRoundLoser)) return;
+
+    bool        stuck  = false;
+    bool        gaveUp = false;
+    uint32_t    frames = 0;
+    AcquireSRWLockExclusive(&s_BrlLock);
+    if (BrlTrack* t = BrlFindLocked(ch, true)) {
+        if (s.anim == kAnim_Neutral) {
+            t->framesGetUp = 0;
+            t->framesOther = 0;                       // vanilla completes the action itself
+        } else if (s.anim == kAnim_GetUp) {
+            frames = ++t->framesGetUp;
+            stuck  = frames >= kBrlStuckGetUpFrames;
+        } else {
+            frames = ++t->framesOther;
+            stuck  = frames >= kBrlStuckOtherFrames;
+        }
+        if (stuck) {
+            if (t->forced >= kBrlMaxForcedFinish) {
+                gaveUp = (t->forced == kBrlMaxForcedFinish);
+                if (gaveUp) ++t->forced;               // log the give-up once
+                stuck = false;
+            } else {
+                ++t->forced;
+                t->framesGetUp = 0;
+                t->framesOther = 0;
+            }
+        }
+    }
+    ReleaseSRWLockExclusive(&s_BrlLock);
+
+    if (stuck) {
+        FinishStuckLoser(ch, s, (s.anim == kAnim_GetUp) ? "get-up animation never ends" : "get-up animation never started", frames);
+    } else if (gaveUp) {
+        LogNetcode("[RoundFix] L%d still stuck in BETWEEN_ROUND_LOSER after %u forced finishes (anim=0x%X) -> giving up, see [RoundDiag] lines.",
+                   s.team, kBrlMaxForcedFinish, s.anim);
+    }
+}
+
+// NextRound state 6 -> 7 / scene end: leaders must be standing (or getting up) by now.
+void RescueLeaders(const char* when, bool sceneEnd) noexcept {
+    for (int32_t team = 0; team < 2; ++team) {
+        void* ch = LeaderOf(team);
+        ChrSnap s{};
+        if (!ch || !ReadChrSnap(ch, &s)) continue;
+        const bool queuedGetUp = (s.pend != 0 && s.next == kAct_BetweenRoundLoser && s.cur != kAct_BetweenRoundLoser);
+        if (IsLyingAction(s.cur) && !queuedGetUp) {
+            int32_t rc = 0;
+            const bool ok = ForceActionSeh(ch, kAct_BetweenRoundLoser, true, &rc);
+            const int32_t rcSet = rc;
+            if (!ok || rc == 0) {
+                ForceActionSeh(ch, kAct_BetweenRoundLoser, false, &rc);
+            }
+            LogNetcode("[RoundFix] f=%d %s: L%d leader still lying in %s(0x%X) anim=0x%X -> BETWEEN_ROUND_LOSER get-up (SetAction rc=%d, final rc=%d).",
+                       CurrentSimFrame(), when, team, ActName(s.cur), s.cur, s.anim, rcSet, rc);
+        } else if (sceneEnd && s.cur == kAct_BetweenRoundLoser && !HasQueuedActionOtherThan(s, kAct_BetweenRoundLoser) &&
+                   s.anim != kAnim_GetUp && s.anim != kAnim_Neutral) {
+            FinishStuckLoser(ch, s, "still down at the end of the between-round scene", 0);
+        }
+    }
+}
+
+void StartPostRoundWatch() noexcept {
+    s_PostWatchCalls.store(0, std::memory_order_relaxed);
+    s_RoundWatchPhase.store(2, std::memory_order_release);
+}
+
+// Called from hk_CtrlBattleSync every frame (read-only).
+void RoundDiagTick() noexcept {
+    const int32_t phase = s_RoundWatchPhase.load(std::memory_order_acquire);
+    if (phase == 1) {
+        // Scene never reached state 7 (disconnect, quit): stop the live action log after ~60 s.
+        if (s_SceneWatchCalls.fetch_add(1, std::memory_order_relaxed) > 3600u) {
+            int32_t expected = 1;
+            s_RoundWatchPhase.compare_exchange_strong(expected, 0, std::memory_order_acq_rel);
+        }
+        return;
+    }
+    if (phase != 2) return;
+    const uint32_t tick = s_PostWatchCalls.fetch_add(1, std::memory_order_relaxed);
+    if (tick == 0) s_PostWatchLastLogged = 0;
+    if (tick > kPostWatchTicks) {
+        int32_t expected = 2;
+        if (s_RoundWatchPhase.compare_exchange_strong(expected, 0, std::memory_order_acq_rel)) {
+            LogLeaders("post-round watch finished (~30 s)");
+        }
+        return;
+    }
+    if (tick == 0 || tick - s_PostWatchLastLogged >= kPostWatchEvery) {
+        s_PostWatchLastLogged = tick;
+        char tag[64];
+        std::snprintf(tag, sizeof(tag), "+%u ticks into next round", tick);
+        LogLeaders(tag);
+    }
+}
+
 struct NextRoundSnap {
     int32_t state;
     int32_t wait;
     int32_t f158;
     int32_t f15c;
     int32_t f160;
+    int32_t f194;
 };
 
 bool ReadNextRoundSnap(const void* pScene, NextRoundSnap* out) noexcept {
@@ -926,6 +1493,7 @@ bool ReadNextRoundSnap(const void* pScene, NextRoundSnap* out) noexcept {
         out->f158  = *reinterpret_cast<const int32_t*>(b + 0x158);
         out->f15c  = *reinterpret_cast<const int32_t*>(b + 0x15C);
         out->f160  = *reinterpret_cast<const int32_t*>(b + 0x160);
+        out->f194  = *reinterpret_cast<const int32_t*>(b + 0x194);
         return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return false;
@@ -943,31 +1511,64 @@ void __fastcall hk_NextRoundCtrlState(void* pScene) {
     const bool okBefore = pScene && ReadNextRoundSnap(pScene, &before);
     oNextRoundCtrl(pScene);
     NextRoundSnap after{};
-    if (!okBefore || !ReadNextRoundSnap(pScene, &after) || s_NrLines > 3000) return;
+    if (!okBefore || !ReadNextRoundSnap(pScene, &after)) return;
+    const bool online = GameTraceOnline();
+    const bool logOk  = s_NrLines <= 3000;
 
-    if (pScene != s_NrScene || (before.state == 0 && s_NrState > 0)) {
+    // New scene: other object, or the (reused) state machine went backwards (it only moves forward 0..7).
+    if (pScene != s_NrScene || before.state < s_NrState) {
         s_NrScene        = pScene;
         s_NrState        = before.state;
         s_NrTicksInState = 0;
         s_NrSceneTicks   = 0;
-        ++s_NrLines;
-        LogNetcode("[NextRound] Between-round scene started (state=%d, online=%d)", before.state, GameTraceOnline() ? 1 : 0);
+        s_SceneWatchCalls.store(0, std::memory_order_relaxed);
+        s_RoundWatchPhase.store(1, std::memory_order_release);
+        if (logOk) {
+            ++s_NrLines;
+            BattleRoundSnap b{ -1, -1, -1, -1, -1 };
+            ReadBattleRoundSnap(&b);
+            LogNetcode("[NextRound] Between-round scene started (state=%d, online=%d) | round result=%d flags=0x%X wins=%d:%d need=%d",
+                       before.state, online ? 1 : 0, b.result, b.flags, b.wins0, b.wins1, b.need);
+            DumpLeaderActionHistory();
+            LogLeaders("scene start");
+        }
     }
     ++s_NrSceneTicks;
     if (after.state != s_NrState) {
-        ++s_NrLines;
-        LogNetcode("[NextRound] state %d -> %d after %llu ticks (scene tick %llu, wait=%d, f158=%d f15c=%d f160=%d)",
-                   s_NrState, after.state,
-                   static_cast<unsigned long long>(s_NrTicksInState + 1),
-                   static_cast<unsigned long long>(s_NrSceneTicks),
-                   after.wait, after.f158, after.f15c, after.f160);
+        const int32_t from = s_NrState;
+        if (logOk) {
+            ++s_NrLines;
+            LogNetcode("[NextRound] state %d -> %d after %llu ticks (scene tick %llu, wait=%d, f158=%d f15c=%d f160=%d)",
+                       from, after.state,
+                       static_cast<unsigned long long>(s_NrTicksInState + 1),
+                       static_cast<unsigned long long>(s_NrSceneTicks),
+                       after.wait, after.f158, after.f15c, after.f160);
+            char tag[48];
+            std::snprintf(tag, sizeof(tag), "after state %d -> %d", from, after.state);
+            LogLeaders(tag);
+        }
         s_NrState        = after.state;
         s_NrTicksInState = 0;
-    } else if ((++s_NrTicksInState % 300ULL) == 0ULL) {
+        if (from == 6 && after.state == 7) {
+            if (online) RescueLeaders("NextRound state 6->7", false);
+            StartPostRoundWatch();
+        }
+    } else if ((++s_NrTicksInState % 300ULL) == 0ULL && logOk) {
         ++s_NrLines;
         LogNetcode("[NextRound] still in state %d for %llu ticks (wait=%d, f158=%d f15c=%d f160=%d)",
                    after.state, static_cast<unsigned long long>(s_NrTicksInState),
                    after.wait, after.f158, after.f15c, after.f160);
+        LogLeaders("stalled state");
+    }
+    // State 7 sets +0x194 once the round-start UI finished and the scene is about to close.
+    if (before.f194 == 0 && after.f194 != 0) {
+        if (logOk) {
+            ++s_NrLines;
+            LogNetcode("[NextRound] scene finished after %llu ticks (next round starts).", static_cast<unsigned long long>(s_NrSceneTicks));
+            LogLeaders("scene end");
+        }
+        if (online) RescueLeaders("NextRound scene end", true);
+        if (s_RoundWatchPhase.load(std::memory_order_acquire) != 2) StartPostRoundWatch();
     }
 }
 
@@ -1047,6 +1648,7 @@ void __fastcall hk_CtrlBattleSync(void* pBattleBase) {
 
     oCtrlBattleSync(pBattleBase);
     P2PDiagTick(pSync);
+    RoundDiagTick();
 
     // Telemetry periodic report (every 300 battle ticks = 5 seconds at 60 FPS)
     uint64_t totalTicks = g_Telemetry.totalBattleFrames.fetch_add(1, std::memory_order_relaxed) + 1;
@@ -1598,6 +2200,8 @@ void InitializeNetcodeHooks() {
             { "Game::DebugPrintf (trace -> log)",           kRva_GameDebugPrintf,    kPrologue_GameDebugPrintf,    sizeof(kPrologue_GameDebugPrintf),    reinterpret_cast<LPVOID>(&hk_GameDebugPrintf),    reinterpret_cast<LPVOID*>(&oGameDebugPrintf) },
             { "ccSceneFreeBattleNextRound::CtrlState",      kRva_NextRoundCtrlState, kPrologue_NextRoundCtrlState, sizeof(kPrologue_NextRoundCtrlState), reinterpret_cast<LPVOID>(&hk_NextRoundCtrlState), reinterpret_cast<LPVOID*>(&oNextRoundCtrl) },
             { "ccUiFlash::InvokeMethod (round HUD trace)",  kRva_UiInvokeMethod,     kPrologue_UiInvokeMethod,     sizeof(kPrologue_UiInvokeMethod),     reinterpret_cast<LPVOID>(&hk_UiInvoke),           reinterpret_cast<LPVOID*>(&oUiInvoke) },
+            { "CtrlAct BETWEEN_ROUND_LOSER (RoundFix)",     kRva_BetweenRoundLoserAct, kPrologue_BetweenRoundLoserAct, sizeof(kPrologue_BetweenRoundLoserAct), reinterpret_cast<LPVOID>(&hk_BetweenRoundLoserAct), reinterpret_cast<LPVOID*>(&oBetweenRoundLoserAct) },
+            { "ccPlayer::ChangeAction (RoundDiag)",         kRva_ChangeActionCore,   kPrologue_ChangeActionCore,   sizeof(kPrologue_ChangeActionCore),   reinterpret_cast<LPVOID>(&hk_ChangeActionCore),   reinterpret_cast<LPVOID*>(&oChangeActionCore) },
         };
         expectedCount += static_cast<int>(std::size(traceHooks));
         for (const auto& h : traceHooks) {
@@ -1605,7 +2209,8 @@ void InitializeNetcodeHooks() {
                 ++installedCount;
             }
         }
-        LogNetcode("[LeagueFix] Diagnostic build: parallel-group delay agreement ON | game trace .rdata=[+0x%llX..+0x%llX)",
+        LogNetcode("[LeagueFix] Build 3: parallel-group delay agreement ON | RoundFix (between-round get-up rescue) %s | game trace .rdata=[+0x%llX..+0x%llX)",
+                   oBetweenRoundLoserAct ? "ON" : "OFF (hook failed)",
                    static_cast<unsigned long long>(s_RdataBegin ? s_RdataBegin - g_BaseAddress : 0),
                    static_cast<unsigned long long>(s_RdataEnd ? s_RdataEnd - g_BaseAddress : 0));
     }
