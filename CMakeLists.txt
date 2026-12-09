@@ -25,6 +25,7 @@ add_library(d3dcompiler_47 SHARED
     src/rtt_negotiation.cpp
     src/packet_redundancy.cpp
     src/netcode_hooks.cpp
+    src/file_mods.cpp
     d3dcompiler_47.def
 )
 
