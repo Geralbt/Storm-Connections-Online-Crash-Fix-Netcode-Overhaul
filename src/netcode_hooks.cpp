@@ -102,6 +102,7 @@ void ResetPerMatchPacingState() noexcept {
     s_LastLoggedCoercion            = 0;
     s_LastWatcherLoggedCoercion     = 0;
     ResetSpectatorRelayState();
+    ResetInputFixMatchState();
     s_MatchStartStallCount          = g_Telemetry.lockstepStallFrames.load(std::memory_order_relaxed);
     s_MatchPeakSyncFrame            = 0;
     s_MatchStallsAtPeakFrame        = 0;
@@ -895,10 +896,12 @@ void SanitizeTraceLine(char* s) noexcept {
 }
 
 // 2 = per-frame spam that pushed useful lines out of the log, 3 = round / battle-begin messages
-// (the burst of 6 hid the round-2 begin lines in the previous build), 1 = everything else.
+// (the burst of 6 hid the round-2 begin lines in the previous build), 4 = the desync fingerprint line
+// (always parsed for [DesyncDiag], printed like a key line), 1 = everything else.
 uint8_t ClassifyTraceFormat(const char* fmt) noexcept {
     char f[168];
     if (!TryCopyCString(f, sizeof(f), fmt) || f[0] == '\0') return 1;
+    if (std::strstr(f, "checkHandler")) return 4;
     static const char* const kMuted[] = { "CheckSum", "Check Sum", "UDP Reveice", "Remain Size", "frame deviate",
                                           "IsMemberConnected", "LimitPosition", "SkillPosition", "skillHandle", "TEX:",
                                           "OpenerLoad", "DuelLoader", "AccessoryLoader", "parsing sim:", "Successfully apply" };
@@ -925,7 +928,8 @@ void hk_GameDebugPrintf(const char* fmt, ...) {
         slot->verdict.store(verdict, std::memory_order_release);
     }
     if (verdict == 2) return;
-    if (!GameTraceAdmit(hit, (verdict == 3) ? kGameTraceBurstKey : kGameTraceBurst)) return;
+    const bool admit = GameTraceAdmit(hit, (verdict >= 3) ? kGameTraceBurstKey : kGameTraceBurst);
+    if (!admit && verdict != 4) return;
 
     char buf[640];
     va_list ap;
@@ -933,11 +937,15 @@ void hk_GameDebugPrintf(const char* fmt, ...) {
     const bool ok = TryFormatGameTrace(buf, sizeof(buf), fmt, ap);
     va_end(ap);
     if (!ok) {
-        LogNetcode("[Game] <unreadable argument> fmt=+0x%llX", static_cast<unsigned long long>(f - g_BaseAddress));
+        if (admit) LogNetcode("[Game] <unreadable argument> fmt=+0x%llX", static_cast<unsigned long long>(f - g_BaseAddress));
         return;
     }
     SanitizeTraceLine(buf);
     if (buf[0] == '\0') return;
+    if (verdict == 4) {
+        NoteDesyncCheckLine(buf);
+        if (!admit) return;
+    }
     if (hit > kGameTraceBurst) {
         LogNetcode("[Game] %s  (x%u)", buf, hit);
     } else {
@@ -1676,7 +1684,7 @@ void NormalizeLobbyRoundsSetting() noexcept {
     int32_t  rounds   = 0;
     if (!ReadGlobalObjI32Seh(kRva_GameSettingsPtr, kSettings_RoundsToWin, &settings, &rounds) || rounds == kOnlineRoundsToWin) return;
     if (WriteObjI32Seh(settings, kSettings_RoundsToWin, kOnlineRoundsToWin)) {
-        LogNetcode("[RoundsFix] Custom/league lobby: rounds-to-win setting was %d on this PC (left over from the previous mode) -> %d.",
+        LogNetcode("[RoundsFix] Custom/league lobby: rounds-to-win setting was %d on this PC (this lobby never sets it; non-hosts get -1) -> %d.",
                    rounds, kOnlineRoundsToWin);
     }
 }
@@ -2295,7 +2303,7 @@ void InitializeNetcodeHooks() {
                 ++installedCount;
             }
         }
-        LogNetcode("[LeagueFix] Build 5: parallel-group delay agreement ON (broadcast sender checked) | RoundsFix (rounds-to-win = 2 on every PC) ON | RoundFix (get-up rescue) %s | game trace .rdata=[+0x%llX..+0x%llX)",
+        LogNetcode("[LeagueFix] Build 6: InputFix (two opposite directions -> neutral on both PCs, keyboard desync) ON | parallel-group delay agreement ON (broadcast sender checked) | RoundsFix (rounds-to-win = 2 on every PC) ON | RoundFix (get-up rescue) %s | game trace .rdata=[+0x%llX..+0x%llX)",
                    oBetweenRoundLoserAct ? "ON" : "OFF (hook failed)",
                    static_cast<unsigned long long>(s_RdataBegin ? s_RdataBegin - g_BaseAddress : 0),
                    static_cast<unsigned long long>(s_RdataEnd ? s_RdataEnd - g_BaseAddress : 0));

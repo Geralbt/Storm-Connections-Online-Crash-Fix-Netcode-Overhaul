@@ -68,6 +68,10 @@ extern int32_t s_StalledTicksOnConfFrame;
 extern int32_t s_InitialSpectatorWaitTicks;
 
 void ResetPerMatchPacingState() noexcept;
+// [InputFix] (packet_redundancy.cpp): per-match counters, and the once-per-match explanation of a
+// "checkHandler" desync line (called from the game-trace hook).
+void ResetInputFixMatchState() noexcept;
+void NoteDesyncCheckLine(const char* line) noexcept;
 
 // Game internal helper function typedefs
 using fnInputBufReset_t            = void(__fastcall*)(ccNetInputBuffer* pInputBuf);

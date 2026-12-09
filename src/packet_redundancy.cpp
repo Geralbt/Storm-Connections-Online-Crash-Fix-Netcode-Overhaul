@@ -1,5 +1,7 @@
 #include "netcode_internal.h"
 #include <algorithm>
+#include <atomic>
+#include <cstdlib>
 #include <cstring>
 
 // ============================================================================
@@ -125,6 +127,84 @@ bool IsDatagramSafeForVanillaPeer(const uint8_t* buf, uint32_t totalBytes) noexc
     }
 
     return (remain == 0);
+}
+
+// ----------------------------------------------------------------------------
+// [InputFix] Opposite-direction (SOCD) desync fix
+//
+// The wire format can carry only ONE half of each stick axis:
+//   SerializeOneFrame (0x1410F25D0) packs the 8 analog words of a frame into 2+2 words:
+//     pair 0 (+0x0C,+0x0E): sends +0x0C if it is non-zero, otherwise +0x0E (tagged 0x8000)
+//     pair 1 (+0x10,+0x12): sends +0x12 (tagged 0x8000) if it is non-zero, otherwise +0x10
+//     pair 2 (+0x14,+0x16) and pair 3 (+0x18,+0x1A): same as pair 1 (the second half wins)
+//   and the receiver (0x1410ED580) restores exactly one half and zeroes the other.
+// A gamepad stick never holds both halves of one axis. The keyboard can: every pressed key that is bound to a
+// stick direction writes 0x7FFF into its own half (0x14129FDC6 / 0x14129FFE5), and the game's own axis is
+// "half A - half B" (+0x50/+0x52 at 0x1412A0325). Holding Left+Right (or Up+Down) for a single frame therefore
+// stores BOTH halves on this PC: here the character gets "no direction", while the opponent decodes only one
+// half and gets a full direction. The character moves on one screen only, the per-frame position fingerprints
+// (ccNetSyncCheckWriter 0x1406155D0) differ, checkHandler fires, IsDeviate() -> COERCION_LEAVE = "disconnect".
+// Fix: right after the local frame is sampled (before it is sent and long before the local simulation uses it,
+// which happens >= 1 tick later) resolve such a pair in the local input buffer. Then both PCs use the very same
+// input. Normal path: both halves -> neutral (what this player already saw here, and the usual fighting-game rule).
+// If the mod does not re-serialize the packet itself (vanilla bytes already sent), mirror what the wire kept.
+// ----------------------------------------------------------------------------
+constexpr int32_t kInputFixLogFirst = 12;
+std::atomic<uint64_t> s_InputFixTotal{0};
+std::atomic<uint32_t> s_InputFixMatch{0};
+std::atomic<int32_t>  s_InputFixLastFrame{-1};
+std::atomic<uint32_t> s_InputFixLastMask{0};
+std::atomic<bool>     s_DesyncDiagLogged{false};
+
+uint8_t ResolveOppositeHalves(int16_t* w, bool neutral) noexcept {
+    uint8_t mask = 0;
+    for (int32_t pair = 0; pair < 4; ++pair) {
+        int16_t& a = w[pair * 2];
+        int16_t& b = w[pair * 2 + 1];
+        if (a == 0 || b == 0) continue;
+        mask |= static_cast<uint8_t>(1u << pair);
+        if (neutral) {
+            a = 0;
+            b = 0;
+        } else if (pair == 0) {
+            b = 0; // the wire keeps the first half of pair 0
+        } else {
+            a = 0; // ...and the second half of pairs 1..3
+        }
+    }
+    return mask;
+}
+
+const char* InputFixPairText(uint32_t mask) noexcept {
+    if ((mask & 0x3u) == 0x3u) return "left stick: both axes (e.g. left+right AND up+down)";
+    if (mask & 0x1u)           return "left stick: two opposite directions of axis 1";
+    if (mask & 0x2u)           return "left stick: two opposite directions of axis 2";
+    return "right stick: two opposite directions";
+}
+
+void ResolveLocalFrameOppositeDirections(ccNetFreeBattleSync* pSync, int32_t frame, bool neutral) noexcept {
+    if (!pSync || !pSync->m_pInputBuffer || !g_fnInputBufGetOrAdvanceSlot) return;
+    const int32_t myIdx = pSync->m_myPlayerIdx;
+    if (myIdx < 0 || myIdx >= 4) return;
+    if (frame < std::max<int32_t>(1, pSync->m_netDelayFrames) || frame > 0xFFFF) return; // pre-seeded frames are empty
+    ccNetFrameSlot* slot = g_fnInputBufGetOrAdvanceSlot(pSync->m_pInputBuffer, frame);
+    if (!slot || slot->frameNumber != frame) return;
+    ccNetSlotPlayerEntry& me = slot->players[myIdx];
+    if (me.bReceived == 0) return;
+
+    const uint8_t mask = ResolveOppositeHalves(me.analogWords, neutral);
+    if (mask == 0) return;
+
+    const uint64_t total = s_InputFixTotal.fetch_add(1, std::memory_order_relaxed) + 1;
+    const uint32_t inMatch = s_InputFixMatch.fetch_add(1, std::memory_order_relaxed) + 1;
+    s_InputFixLastFrame.store(frame, std::memory_order_relaxed);
+    s_InputFixLastMask.store(mask, std::memory_order_relaxed);
+    if (inMatch <= static_cast<uint32_t>(kInputFixLogFirst) || (inMatch % 100u) == 0u) {
+        LogNetcode("[InputFix] Frame %d: %s held at the same time -> %s on BOTH PCs (vanilla sends only one of them, "
+                   "so the opponent's game would move this character and the match would end as a desync). #%u this match, %llu total.",
+                   frame, InputFixPairText(mask), neutral ? "neutral" : "the half the network keeps",
+                   inMatch, static_cast<unsigned long long>(total));
+    }
 }
 
 // Clamps outbound NACK headers at the start of m_pRawUdpSendBuf to at most kMaxOutboundNacksPerTick (4)
@@ -434,6 +514,46 @@ void ResetSpectatorRelayState() noexcept {
     g_LastSessionPreWarmTickMs.store(0, std::memory_order_relaxed);
 }
 
+void ResetInputFixMatchState() noexcept {
+    s_InputFixMatch.store(0, std::memory_order_relaxed);
+    s_InputFixLastFrame.store(-1, std::memory_order_relaxed);
+    s_InputFixLastMask.store(0, std::memory_order_relaxed);
+    s_DesyncDiagLogged.store(false, std::memory_order_relaxed);
+}
+
+// Called with every formatted "10467 checkHandler [a] [b]" game line (printed by ReceivePackets 0x1410F2D2A when
+// the per-frame fingerprints of two players differ). a = fingerprint computed on player 0's PC, b = on player 1's PC.
+// Fingerprint (ccNetSyncCheckWriter 0x1406155D0): bits 8..15 = popcount(x+y+z) of team 0's leader, bits 16..23 = the
+// same for team 1's leader, bits 24..31 = time-limit setting. Logged once per match.
+void NoteDesyncCheckLine(const char* line) noexcept {
+    if (!line) return;
+    const char* p = std::strstr(line, "checkHandler [");
+    if (!p) return;
+    p += std::strlen("checkHandler [");
+    char* end = nullptr;
+    const long a = std::strtol(p, &end, 10);
+    if (!end || end == p) return;
+    const char* q = std::strchr(end, '[');
+    if (!q) return;
+    const long b = std::strtol(q + 1, &end, 10);
+    if (!end || end == q + 1) return;
+    if (s_DesyncDiagLogged.exchange(true, std::memory_order_relaxed)) return;
+
+    const uint32_t ua = static_cast<uint32_t>(a), ub = static_cast<uint32_t>(b);
+    const uint32_t t0a = (ua >> 8) & 0xFFu, t0b = (ub >> 8) & 0xFFu;
+    const uint32_t t1a = (ua >> 16) & 0xFFu, t1b = (ub >> 16) & 0xFFu;
+    const char* who = (t0a != t0b && t1a != t1b) ? "BOTH team leaders"
+                    : (t0a != t0b)               ? "the team leader of player 0 (first battler)"
+                    : (t1a != t1b)               ? "the team leader of player 1 (second battler)"
+                                                 : "no leader position (other part of the fingerprint)";
+    LogNetcode("[DesyncDiag] The two game copies stopped matching: %s is at a different place on the two PCs "
+               "(team-0 leader %u vs %u, team-1 leader %u vs %u; player 0's PC vs player 1's PC). The game ends the match "
+               "on the first difference. InputFix on this PC this match: %u opposite-direction frame(s) resolved (last at frame %d). "
+               "If the moved character belongs to a PC without Build 6, that player's keyboard (two opposite directions) is the likely cause.",
+               who, t0a, t0b, t1a, t1b, s_InputFixMatch.load(std::memory_order_relaxed),
+               s_InputFixLastFrame.load(std::memory_order_relaxed));
+}
+
 // Opens Steam P2P Channel 6 connections with ALL lobby/session peers ahead of StartFrameSync
 // (especially critical when Host is Spectating and Client 1 <-> Client 2 must complete ICE/SDR
 // traversal for the first time). Uses a stack-local dummy ccNetUDPSocket and Frame 0 No-Op `{0,1,1}`.
@@ -528,7 +648,12 @@ void PreWarmBattleUdpChannel(ccNetFreeBattleSync* pSync) noexcept {
 
 int32_t __fastcall hk_BuildBattlerSendPacket(ccNetFreeBattleSync* pSync) {
     if (!pSync || !pSync->m_pInputBuffer || !pSync->m_pRawUdpSendBuf) {
-        return oBuildSendPacket(pSync);
+        const int32_t rc = oBuildSendPacket(pSync);
+        if (pSync && pSync->m_pInputBuffer) {
+            // Vanilla bytes go out unchanged here -> keep exactly the half the wire carries.
+            ResolveLocalFrameOppositeDirections(pSync, pSync->m_sendFrameCounter, /*neutral=*/false);
+        }
+        return rc;
     }
 
     // 1. Clamp any outbound NACK headers written by SendBattlerPacket (0x1410F3840) to <= 4 NACKs
@@ -541,10 +666,14 @@ int32_t __fastcall hk_BuildBattlerSendPacket(ccNetFreeBattleSync* pSync) {
     //    and pops at most 1 pending resend request into m_pSendFrameBuf[0].
     const int32_t origFrameCount = oBuildSendPacket(pSync);
 
-    if (!g_fnFreeSyncExtractFramePkt ||
-        !g_fnFreeSyncSerializeOneFrm ||
-        pSync->m_myPlayerIdx < 0 ||
-        pSync->m_myPlayerIdx >= 4) {
+    // [InputFix] The frame vanilla just sampled is still only in our buffer: resolve opposite directions now.
+    // On the normal path every byte that leaves this PC is re-serialized below from the input buffer, so the
+    // neutral result is what the opponent receives. On the fallback path vanilla's bytes are already final.
+    const bool modSerializes = g_fnFreeSyncExtractFramePkt && g_fnFreeSyncSerializeOneFrm &&
+                               pSync->m_myPlayerIdx >= 0 && pSync->m_myPlayerIdx < 4;
+    ResolveLocalFrameOppositeDirections(pSync, pSync->m_sendFrameCounter, /*neutral=*/modSerializes);
+
+    if (!modSerializes) {
         return origFrameCount;
     }
 
