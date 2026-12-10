@@ -57,6 +57,15 @@ constexpr wchar_t kAssetDll[]     = L"d3dcompiler_47.dll";
 constexpr wchar_t kAssetSha[]     = L"d3dcompiler_47.dll.sha256";
 constexpr wchar_t kStateSection[] = L"Update";
 
+// On-screen messages (Russian; \u escapes so the source encoding does not matter).
+const wchar_t kToastUpdatedA[] = L"\u041c\u043e\u0434 Storm \u043e\u0431\u043d\u043e\u0432\u043b\u0451\u043d \u0434\u043e \u0432\u0435\u0440\u0441\u0438\u0438 ";
+const wchar_t kToastUpdatedB[] = L".\n\u041f\u0435\u0440\u0435\u0437\u0430\u043f\u0443\u0441\u0442\u0438\u0442\u0435 \u0438\u0433\u0440\u0443, \u0447\u0442\u043e\u0431\u044b \u043e\u0431\u043d\u043e\u0432\u043b\u0435\u043d\u0438\u0435 \u0437\u0430\u0440\u0430\u0431\u043e\u0442\u0430\u043b\u043e.";
+const wchar_t kToastFilesA[] = L"\u0417\u0430\u0433\u0440\u0443\u0436\u0435\u043d\u044b \u043d\u043e\u0432\u044b\u0435 \u0444\u0430\u0439\u043b\u044b \u043c\u043e\u0434\u043e\u0432: ";
+const wchar_t kToastFilesB[] = L".\n\u041f\u0435\u0440\u0435\u0437\u0430\u043f\u0443\u0441\u0442\u0438\u0442\u0435 \u0438\u0433\u0440\u0443, \u0447\u0442\u043e\u0431\u044b \u043e\u043d\u0438 \u0437\u0430\u0440\u0430\u0431\u043e\u0442\u0430\u043b\u0438.";
+const wchar_t kToastRunningA[] = L"\u041c\u043e\u0434 Storm \u043e\u0431\u043d\u043e\u0432\u043b\u0451\u043d: \u0440\u0430\u0431\u043e\u0442\u0430\u0435\u0442 \u0432\u0435\u0440\u0441\u0438\u044f ";
+const wchar_t kToastRollbackA[] = L"\u0412\u0435\u0440\u0441\u0438\u044f ";
+const wchar_t kToastRollbackB[] = L" \u043d\u0435 \u0437\u0430\u043f\u0443\u0441\u0442\u0438\u043b\u0430\u0441\u044c, \u0432\u043e\u0437\u0432\u0440\u0430\u0449\u0435\u043d\u0430 \u043f\u0440\u043e\u0448\u043b\u0430\u044f.\n\u041f\u0435\u0440\u0435\u0437\u0430\u043f\u0443\u0441\u0442\u0438\u0442\u0435 \u0438\u0433\u0440\u0443.";
+
 std::wstring s_DllPath;
 std::wstring s_Dir;
 std::wstring s_StatePath;
@@ -345,48 +354,48 @@ bool WriteWholeFile(const std::wstring& path, const std::string& data) {
 
 // ---- the update itself ---------------------------------------------------------------------------------------------
 // Downloads, checks and puts in place the DLL of release 'tag'.
-void InstallDll(const std::string& json, const std::string& tag) {
+bool InstallDll(const std::string& json, const std::string& tag) {
     std::string dllUrl;
     std::string shaUrl;
     if (!FindAssetUrl(json, kAssetDll, &dllUrl) || !FindAssetUrl(json, kAssetSha, &shaUrl)) {
         LogNetcode("[Update] Release %s has no d3dcompiler_47.dll + .sha256 yet (still building?). Will try again next start.", tag.c_str());
-        return;
+        return false;
     }
     const HttpResult sha = HttpGet(shaUrl, 4096, false);
     const std::string expected = sha.ok ? FirstSha256(sha.body) : std::string();
     if (expected.empty()) {
         LogNetcode("[Update] Could not download the checksum of release %s (HTTP %lu, error %lu).", tag.c_str(), sha.status, sha.error);
-        return;
+        return false;
     }
     const HttpResult dll = HttpGet(dllUrl, kMaxDllBytes, false);
     if (!dll.ok) {
         LogNetcode("[Update] Could not download release %s (HTTP %lu, error %lu).", tag.c_str(), dll.status, dll.error);
-        return;
+        return false;
     }
     std::string actual;
     if (dll.body.size() < kMinDllBytes || dll.body[0] != 'M' || dll.body[1] != 'Z' || !Sha256Hex(dll.body, &actual) || actual != expected) {
         LogNetcode("[Update] Download of release %s failed the check (size %zu, sha256 %s, expected %s); not installed.", tag.c_str(),
                    dll.body.size(), actual.empty() ? "?" : actual.c_str(), expected.c_str());
-        return;
+        return false;
     }
 
     const std::wstring newPath = s_DllPath + L".new";
     const std::wstring oldPath = s_DllPath + L".old";
     if (!WriteWholeFile(newPath, dll.body)) {
         LogNetcode("[Update] Cannot write %ls (error %lu: no write access to the game folder?).", newPath.c_str(), GetLastError());
-        return;
+        return false;
     }
     if (!MoveFileExW(s_DllPath.c_str(), oldPath.c_str(), MOVEFILE_REPLACE_EXISTING)) {
         LogNetcode("[Update] Cannot rename the running DLL (error %lu); release %s not installed.", GetLastError(), tag.c_str());
         DeleteFileW(newPath.c_str());
-        return;
+        return false;
     }
     if (!MoveFileExW(newPath.c_str(), s_DllPath.c_str(), 0)) {
         const DWORD e = GetLastError();
         MoveFileExW(oldPath.c_str(), s_DllPath.c_str(), 0);
         DeleteFileW(newPath.c_str());
         LogNetcode("[Update] Cannot put the new DLL in place (error %lu); kept %s.", e, kModVersion);
-        return;
+        return false;
     }
     StateSet(L"Installed", Widen(tag));
     StateSet(L"Previous", Widen(kModVersion));
@@ -394,6 +403,7 @@ void InstallDll(const std::string& json, const std::string& tag) {
     StateSetInt(L"Verified", 0);
     LogNetcode("[Update] Installed release %s (was %s, %zu bytes, sha256 OK). It is used from the next game start; the old DLL is kept as d3dcompiler_47.dll.old.",
                tag.c_str(), kModVersion, dll.body.size());
+    return true;
 }
 
 // ---- game files (mods\..., mod_overlay\...) published with the release -------------------------------------------
@@ -525,7 +535,7 @@ std::vector<std::pair<std::string, std::string>> LoadManagedList(const std::wstr
     return out;
 }
 
-void SyncGameFiles(const std::string& json, const std::string& tag) {
+int SyncGameFiles(const std::string& json, const std::string& tag) {
     const std::wstring listPath = s_Dir + L"\\mod_update_files.txt";
     std::string manifestUrl;
     std::vector<GameFile> files;
@@ -533,12 +543,12 @@ void SyncGameFiles(const std::string& json, const std::string& tag) {
         const HttpResult m = HttpGet(manifestUrl, 1u << 20, false);
         if (!m.ok) {
             LogNetcode("[Update] Could not download the game file list of release %s (HTTP %lu, error %lu).", tag.c_str(), m.status, m.error);
-            return;
+            return 0;
         }
         files = ParseManifest(m.body);
     } else {
         // Release without a list (older workflow): leave the game files alone.
-        return;
+        return 0;
     }
 
     int updated = 0, unchanged = 0, failed = 0, removed = 0;
@@ -601,6 +611,7 @@ void SyncGameFiles(const std::string& json, const std::string& tag) {
     WriteWholeFile(listPath, newList);
     LogNetcode("[Update] Game files of release %s: %d updated, %d unchanged, %d removed, %d failed.%s", tag.c_str(), updated, unchanged,
                removed, failed, (updated || removed) ? " Changes are used from the next game start." : "");
+    return updated + removed;
 }
 
 void CheckForUpdate() {
@@ -647,12 +658,18 @@ void CheckForUpdate() {
         }
         return;
     }
+    bool dllInstalled = false;
     if (cmp > 0) {
-        InstallDll(rel.body, tag);
+        dllInstalled = InstallDll(rel.body, tag);
     } else {
         LogNetcode("[Update] DLL up to date (release %s).", kModVersion);
     }
-    SyncGameFiles(rel.body, tag);
+    const int filesChanged = SyncGameFiles(rel.body, tag);
+    if (dllInstalled) {
+        ShowModToast((std::wstring(kToastUpdatedA) + Widen(tag) + kToastUpdatedB).c_str(), 15000);
+    } else if (filesChanged > 0) {
+        ShowModToast((std::wstring(kToastFilesA) + std::to_wstring(filesChanged) + kToastFilesB).c_str(), 15000);
+    }
 }
 
 DWORD WINAPI UpdaterThread(LPVOID) {
@@ -694,6 +711,7 @@ void AutoUpdateBootCheck() noexcept {
     if (boots <= kMaxUnstableBoots) {
         s_PendingVerify = true;
         LogNetcode("[Update] Release %s: start %d after the update (confirmed after %lu s of running).", kModVersion, boots, kStableAfterMs / 1000);
+        if (boots == 1) ShowModToast((std::wstring(kToastRunningA) + Widen(kModVersion)).c_str(), 8000);
         return;
     }
 
@@ -713,6 +731,7 @@ void AutoUpdateBootCheck() noexcept {
         StateSetInt(L"Boots", 0);
         LogNetcode("[Update] Release %s did not run 60 s in %d starts -> the previous DLL is back (from the next start). Bad one kept as d3dcompiler_47.dll.bad.",
                    kModVersion, boots - 1);
+        ShowModToast((std::wstring(kToastRollbackA) + Widen(kModVersion) + kToastRollbackB).c_str(), 15000);
     } else {
         LogNetcode("[Update] Rollback of release %s failed (error %lu).", kModVersion, GetLastError());
     }

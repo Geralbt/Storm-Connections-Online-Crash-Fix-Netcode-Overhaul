@@ -327,6 +327,8 @@ bool GrabOverlayActive() noexcept;
 bool GrabOverlayWants(int32_t req, int32_t curBefore) noexcept;
 void GrabOverlayOnChangeAction(void* ch, int32_t team, int32_t req, int32_t curBefore, int32_t force, int32_t rc) noexcept;
 void GrabOverlayOnPresent(void* pNuccD3D11) noexcept;
+// On-screen text panel at the top of the screen (any thread), e.g. "restart the game to apply the update".
+void ShowModToast(const wchar_t* text, uint32_t showMs) noexcept;
 // [FpsFix] (system_tuning.cpp): median FPS of the last 32 presented frames; false until enough frames were seen.
 bool GetSmoothedPresentFps(float* outFps) noexcept;
 

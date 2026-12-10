@@ -1,6 +1,7 @@
 #include "netcode_internal.h"
 
 #include <objbase.h>
+#pragma comment(lib, "gdi32.lib")
 #include <d3d11.h>
 #include <dxgi.h>
 #include <wincodec.h>
@@ -393,13 +394,23 @@ struct Gfx {
     ID3D11RasterizerState*    rs    = nullptr;
     ID3D11DepthStencilState*  dss   = nullptr;
     ID3D11SamplerState*       smp   = nullptr;
+    bool                      coreReady  = false;
+    bool                      failed     = false; // pipeline could not be created: no overlays this session
+    // grab picture
     ID3D11Texture2D*          tex   = nullptr;
     ID3D11ShaderResourceView* srv   = nullptr;
-    bool                      failed = false;
+    bool                      picFailed  = false;
+    // toast (text panel, e.g. "restart the game to apply the update")
+    ID3D11Texture2D*          toastTex = nullptr;
+    ID3D11ShaderResourceView* toastSrv = nullptr;
+    uint32_t                  toastW   = 0;
+    uint32_t                  toastH   = 0;
 };
 Gfx s_Gfx;
 
 void ReleaseGfx() noexcept {
+    SafeRelease(s_Gfx.toastSrv);
+    SafeRelease(s_Gfx.toastTex);
     SafeRelease(s_Gfx.srv);
     SafeRelease(s_Gfx.tex);
     SafeRelease(s_Gfx.smp);
@@ -410,12 +421,15 @@ void ReleaseGfx() noexcept {
     SafeRelease(s_Gfx.ps);
     SafeRelease(s_Gfx.vs);
     SafeRelease(s_Gfx.ctx);
-    s_Gfx.dev    = nullptr;
-    s_Gfx.failed = false;
+    s_Gfx.dev       = nullptr;
+    s_Gfx.coreReady = false;
+    s_Gfx.failed    = false;
+    s_Gfx.picFailed = false;
+    s_Gfx.toastW = s_Gfx.toastH = 0;
 }
 
 bool GfxFail(const char* what, HRESULT hr) noexcept {
-    LogNetcode("[GrabPic] D3D11 setup failed at %s (0x%08X) -> picture OFF for this session (the game is not affected).", what,
+    LogNetcode("[GrabPic] D3D11 setup failed at %s (0x%08X) -> on-screen overlays OFF for this session (the game is not affected).", what,
                static_cast<unsigned>(hr));
     s_Gfx.failed = true;
     return false;
@@ -434,10 +448,11 @@ bool CompileShader(fnD3DCompile_t compile, const char* entry, const char* target
     return true;
 }
 
-bool EnsureGfx(ID3D11Device* dev) noexcept {
-    if (s_Gfx.dev == dev && s_Gfx.srv) return true;
-    if (s_Gfx.dev == dev && s_Gfx.failed) return false;
+// Shaders + states, shared by the grab picture and the toast.
+bool EnsureGfxCore(ID3D11Device* dev) noexcept {
     if (s_Gfx.dev != dev) ReleaseGfx();
+    if (s_Gfx.coreReady) return true;
+    if (s_Gfx.failed) return false;
     s_Gfx.dev = dev;
 
     dev->GetImmediateContext(&s_Gfx.ctx);
@@ -507,9 +522,14 @@ bool EnsureGfx(ID3D11Device* dev) noexcept {
     hr = dev->CreateSamplerState(&sd, &s_Gfx.smp);
     if (FAILED(hr)) return GfxFail("CreateSamplerState", hr);
 
+    s_Gfx.coreReady = true;
+    return true;
+}
+
+ID3D11ShaderResourceView* MakeTexture(const uint8_t* bgra, uint32_t w, uint32_t h, ID3D11Texture2D** tex) noexcept {
     D3D11_TEXTURE2D_DESC td = {};
-    td.Width            = s_Picture.w;
-    td.Height           = s_Picture.h;
+    td.Width            = w;
+    td.Height           = h;
     td.MipLevels        = 1;
     td.ArraySize        = 1;
     td.Format           = DXGI_FORMAT_B8G8R8A8_UNORM;
@@ -517,13 +537,66 @@ bool EnsureGfx(ID3D11Device* dev) noexcept {
     td.Usage            = D3D11_USAGE_IMMUTABLE;
     td.BindFlags        = D3D11_BIND_SHADER_RESOURCE;
     D3D11_SUBRESOURCE_DATA init = {};
-    init.pSysMem     = s_Picture.bgra.get();
-    init.SysMemPitch = s_Picture.w * 4;
-    hr = dev->CreateTexture2D(&td, &init, &s_Gfx.tex);
-    if (FAILED(hr)) return GfxFail("CreateTexture2D", hr);
-    hr = dev->CreateShaderResourceView(s_Gfx.tex, nullptr, &s_Gfx.srv);
-    if (FAILED(hr)) return GfxFail("CreateShaderResourceView", hr);
+    init.pSysMem     = bgra;
+    init.SysMemPitch = w * 4;
+    ID3D11ShaderResourceView* srv = nullptr;
+    if (FAILED(s_Gfx.dev->CreateTexture2D(&td, &init, tex)) || !*tex) return nullptr;
+    if (FAILED(s_Gfx.dev->CreateShaderResourceView(*tex, nullptr, &srv))) {
+        SafeRelease(*tex);
+        return nullptr;
+    }
+    return srv;
+}
+
+bool EnsurePictureTexture() noexcept {
+    if (s_Gfx.srv) return true;
+    if (s_Gfx.picFailed || s_PictureState.load(std::memory_order_acquire) != 2) return false;
+    s_Gfx.srv = MakeTexture(s_Picture.bgra.get(), s_Picture.w, s_Picture.h, &s_Gfx.tex);
+    if (!s_Gfx.srv) {
+        LogNetcode("[GrabPic] Could not create the picture texture (%ux%u) -> grab picture OFF.", s_Picture.w, s_Picture.h);
+        s_Gfx.picFailed = true;
+        return false;
+    }
     return true;
+}
+
+// ---- toast: a text panel rendered with GDI on the caller's thread, uploaded on the render thread ---------------------
+struct ToastPixels {
+    std::unique_ptr<uint8_t[]> bgra;
+    uint32_t w = 0;
+    uint32_t h = 0;
+};
+SRWLOCK              s_ToastLock = SRWLOCK_INIT;
+ToastPixels          s_ToastPending;
+std::atomic<bool>    s_ToastNew{false};
+std::atomic<int64_t> s_ToastStartQpc{0};
+std::atomic<uint32_t> s_ToastShowMs{12000};
+
+void UpdateToastTexture() noexcept {
+    if (!s_ToastNew.exchange(false)) return;
+    ToastPixels px;
+    AcquireSRWLockExclusive(&s_ToastLock);
+    px = std::move(s_ToastPending);
+    ReleaseSRWLockExclusive(&s_ToastLock);
+    if (!px.bgra) return;
+    SafeRelease(s_Gfx.toastSrv);
+    SafeRelease(s_Gfx.toastTex);
+    s_Gfx.toastSrv = MakeTexture(px.bgra.get(), px.w, px.h, &s_Gfx.toastTex);
+    s_Gfx.toastW   = s_Gfx.toastSrv ? px.w : 0;
+    s_Gfx.toastH   = s_Gfx.toastSrv ? px.h : 0;
+}
+
+// Fade in 250 ms, hold, fade out 600 ms.
+float ToastAlpha(int64_t now, int64_t start, bool* done) noexcept {
+    const double t     = QpcToMs(now - start);
+    const double total = s_ToastShowMs.load();
+    *done = t >= total || t < -1000.0;
+    if (*done) return 0.0f;
+    double a = t / 250.0;
+    if (a > 1.0) a = 1.0;
+    const double out = (total - t) / 600.0;
+    if (out < a) a = out;
+    return static_cast<float>(a < 0.0 ? 0.0 : a);
 }
 
 DXGI_FORMAT RtvFormatFor(DXGI_FORMAT f) noexcept {
@@ -626,7 +699,8 @@ void DrawQuad(ID3D11DeviceContext* c, const float rect[4], float r, float g, flo
     c->Draw(4, 0);
 }
 
-void DrawOverlay(IDXGISwapChain* swapChain, float alpha) noexcept {
+// Draws the grab picture (pictureAlpha > 0) and/or the toast (toastAlpha > 0) on top of the finished frame.
+void DrawOverlays(IDXGISwapChain* swapChain, float pictureAlpha, float toastAlpha) noexcept {
     ID3D11Texture2D* back = nullptr;
     HRESULT hr = swapChain->GetBuffer(0, __uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&back));
     if (FAILED(hr) || !back) return;
@@ -643,7 +717,8 @@ void DrawOverlay(IDXGISwapChain* swapChain, float alpha) noexcept {
     } else {
         hr = s_Gfx.dev->CreateRenderTargetView(back, nullptr, &rtv);
     }
-    if (FAILED(hr) || !rtv) {
+    if (FAILED(hr) || !rtv || !bd.Width || !bd.Height) {
+        SafeRelease(rtv);
         SafeRelease(back);
         return;
     }
@@ -674,30 +749,42 @@ void DrawOverlay(IDXGISwapChain* swapChain, float alpha) noexcept {
     c->VSSetConstantBuffers(0, 1, &s_Gfx.cb);
     c->PSSetConstantBuffers(0, 1, &s_Gfx.cb);
     c->PSSetSamplers(0, 1, &s_Gfx.smp);
-    c->PSSetShaderResources(0, 1, &s_Gfx.srv);
 
-    // Background (black, hides the fight behind letterbox bars).
-    const float full[4] = { -1.0f, -1.0f, 1.0f, 1.0f };
-    if (s_Settings.background > 0.0f) {
-        DrawQuad(c, full, 0.0f, 0.0f, 0.0f, alpha * s_Settings.background, false);
+    if (pictureAlpha > 0.001f && s_Gfx.srv) {
+        c->PSSetShaderResources(0, 1, &s_Gfx.srv);
+        // Background (black, hides the fight behind letterbox bars).
+        const float full[4] = { -1.0f, -1.0f, 1.0f, 1.0f };
+        if (s_Settings.background > 0.0f) {
+            DrawQuad(c, full, 0.0f, 0.0f, 0.0f, pictureAlpha * s_Settings.background, false);
+        }
+        float rect[4] = { -1.0f, -1.0f, 1.0f, 1.0f };
+        if (s_Settings.fit != Fit::Stretch) {
+            const double sw = bd.Width;
+            const double sh = bd.Height;
+            const double kx = sw / s_Picture.w;
+            const double ky = sh / s_Picture.h;
+            const double k  = (s_Settings.fit == Fit::Cover) ? (kx > ky ? kx : ky) : (kx < ky ? kx : ky);
+            const float  hw = static_cast<float>(s_Picture.w * k / sw);
+            const float  hh = static_cast<float>(s_Picture.h * k / sh);
+            rect[0] = -hw;
+            rect[1] = -hh;
+            rect[2] = hw;
+            rect[3] = hh;
+        }
+        DrawQuad(c, rect, 1.0f, 1.0f, 1.0f, pictureAlpha, true);
     }
 
-    // Picture.
-    float rect[4] = { -1.0f, -1.0f, 1.0f, 1.0f };
-    if (s_Settings.fit != Fit::Stretch && bd.Width && bd.Height) {
-        const double sw = bd.Width;
-        const double sh = bd.Height;
-        const double kx = sw / s_Picture.w;
-        const double ky = sh / s_Picture.h;
-        const double k  = (s_Settings.fit == Fit::Cover) ? (kx > ky ? kx : ky) : (kx < ky ? kx : ky);
-        const float  hw = static_cast<float>(s_Picture.w * k / sw);
-        const float  hh = static_cast<float>(s_Picture.h * k / sh);
-        rect[0] = -hw;
-        rect[1] = -hh;
-        rect[2] = hw;
-        rect[3] = hh;
+    if (toastAlpha > 0.001f && s_Gfx.toastSrv) {
+        // Top centre; the panel is made for 1080p and scaled with the screen height.
+        c->PSSetShaderResources(0, 1, &s_Gfx.toastSrv);
+        const double scale = bd.Height / 1080.0;
+        const double wNdc  = s_Gfx.toastW * scale * 2.0 / bd.Width;
+        const double hNdc  = s_Gfx.toastH * scale * 2.0 / bd.Height;
+        const double top   = 1.0 - 2.0 * (0.06 * bd.Height) / bd.Height;
+        const float  rect[4] = { static_cast<float>(-wNdc / 2), static_cast<float>(top - hNdc), static_cast<float>(wNdc / 2),
+                                 static_cast<float>(top) };
+        DrawQuad(c, rect, 1.0f, 1.0f, 1.0f, toastAlpha, true);
     }
-    DrawQuad(c, rect, 1.0f, 1.0f, 1.0f, alpha, true);
 
     RestoreState(c, s_Saved);
     SafeRelease(rtv);
@@ -863,26 +950,111 @@ void GrabOverlayOnChangeAction(void* ch, int32_t team, int32_t req, int32_t curB
 }
 
 void GrabOverlayOnPresent(void* pNuccD3D11) noexcept {
-    if (!s_Enabled) return;
-    const int64_t start = s_ShowStartQpc.load(std::memory_order_acquire);
-    if (start == 0) return;
-    if (s_PictureState.load(std::memory_order_acquire) != 2) return;
-
-    float alpha = 0.0f;
-    bool  done  = false;
-    ComputeAlpha(QpcNow(), start, s_EndRequestQpc.load(std::memory_order_acquire), &alpha, &done);
-    if (done) {
-        int64_t expected = start;
-        s_ShowStartQpc.compare_exchange_strong(expected, 0);
-        return;
+    // Grab picture
+    float pictureAlpha = 0.0f;
+    const int64_t start = s_Enabled ? s_ShowStartQpc.load(std::memory_order_acquire) : 0;
+    if (start != 0 && s_PictureState.load(std::memory_order_acquire) == 2) {
+        bool done = false;
+        ComputeAlpha(QpcNow(), start, s_EndRequestQpc.load(std::memory_order_acquire), &pictureAlpha, &done);
+        if (done) {
+            int64_t expected = start;
+            s_ShowStartQpc.compare_exchange_strong(expected, 0);
+            pictureAlpha = 0.0f;
+        }
     }
-    if (alpha <= 0.001f) return;
+    // Toast
+    float toastAlpha = 0.0f;
+    int64_t toastStart = s_ToastStartQpc.load(std::memory_order_acquire);
+    if (toastStart == -1) { // shown from the first presented frame after ShowModToast
+        const int64_t now = QpcNow();
+        if (s_ToastStartQpc.compare_exchange_strong(toastStart, now)) toastStart = now;
+    }
+    if (toastStart > 0) {
+        bool done = false;
+        toastAlpha = ToastAlpha(QpcNow(), toastStart, &done);
+        if (done) {
+            int64_t expected = toastStart;
+            s_ToastStartQpc.compare_exchange_strong(expected, 0);
+            toastAlpha = 0.0f;
+        }
+    }
+    if (pictureAlpha <= 0.001f && toastAlpha <= 0.001f) return;
 
     ID3D11Device*   dev = nullptr;
     IDXGISwapChain* sc  = nullptr;
     if (!ReadNuccSwapChain(pNuccD3D11, &dev, &sc)) return;
-    if (!EnsureGfx(dev)) return;
-    DrawOverlay(sc, alpha);
+    if (!EnsureGfxCore(dev)) return;
+    if (pictureAlpha > 0.001f && !EnsurePictureTexture()) pictureAlpha = 0.0f;
+    if (toastAlpha > 0.001f) UpdateToastTexture();
+    DrawOverlays(sc, pictureAlpha, toastAlpha);
+}
+
+// Text panel shown at the top of the screen for showMs (any thread; text is drawn here with GDI).
+void ShowModToast(const wchar_t* text, uint32_t showMs) noexcept {
+    if (!text || !*text) return;
+    HDC dc = CreateCompatibleDC(nullptr);
+    if (!dc) return;
+    HFONT font = CreateFontW(-30, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                             ANTIALIASED_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
+    HGDIOBJ oldFont = SelectObject(dc, font);
+    RECT measure = { 0, 0, 1300, 0 };
+    DrawTextW(dc, text, -1, &measure, DT_CALCRECT | DT_WORDBREAK | DT_CENTER | DT_NOPREFIX);
+    constexpr int kPadX = 30;
+    constexpr int kPadY = 16;
+    constexpr int kBar  = 8; // orange stripe on the left
+    const int w = measure.right + 2 * kPadX + kBar;
+    const int h = measure.bottom + 2 * kPadY;
+
+    BITMAPINFO bi = {};
+    bi.bmiHeader.biSize        = sizeof(BITMAPINFOHEADER);
+    bi.bmiHeader.biWidth       = w;
+    bi.bmiHeader.biHeight      = -h; // top-down
+    bi.bmiHeader.biPlanes      = 1;
+    bi.bmiHeader.biBitCount    = 32;
+    bi.bmiHeader.biCompression = BI_RGB;
+    void*   bits = nullptr;
+    HBITMAP bmp  = (w > 0 && h > 0) ? CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &bits, nullptr, 0) : nullptr;
+    if (bmp && bits) {
+        HGDIOBJ oldBmp = SelectObject(dc, bmp);
+        std::memset(bits, 0, static_cast<size_t>(w) * h * 4);
+        SetBkMode(dc, TRANSPARENT);
+        SetTextColor(dc, RGB(255, 255, 255));
+        RECT tr = { kBar + kPadX, kPadY, w - kPadX, h - kPadY };
+        DrawTextW(dc, text, -1, &tr, DT_WORDBREAK | DT_CENTER | DT_NOPREFIX);
+        GdiFlush();
+
+        ToastPixels px;
+        px.bgra.reset(new (std::nothrow) uint8_t[static_cast<size_t>(w) * h * 4]);
+        if (px.bgra) {
+            px.w = static_cast<uint32_t>(w);
+            px.h = static_cast<uint32_t>(h);
+            const uint8_t* src = static_cast<const uint8_t*>(bits);
+            uint8_t*       dst = px.bgra.get();
+            for (int y = 0; y < h; ++y) {
+                for (int x = 0; x < w; ++x) {
+                    const size_t i  = (static_cast<size_t>(y) * w + x) * 4;
+                    const int    cv = (src[i] > src[i + 1] ? (src[i] > src[i + 2] ? src[i] : src[i + 2]) : (src[i + 1] > src[i + 2] ? src[i + 1] : src[i + 2]));
+                    const bool   bar = x < kBar;
+                    const int    bgB = bar ? 0x20 : 22, bgG = bar ? 0x80 : 22, bgR = bar ? 0xFF : 26, bgA = bar ? 255 : 220;
+                    dst[i + 0] = static_cast<uint8_t>(bgB + (255 - bgB) * cv / 255);
+                    dst[i + 1] = static_cast<uint8_t>(bgG + (255 - bgG) * cv / 255);
+                    dst[i + 2] = static_cast<uint8_t>(bgR + (255 - bgR) * cv / 255);
+                    dst[i + 3] = static_cast<uint8_t>(bgA + (255 - bgA) * cv / 255);
+                }
+            }
+            AcquireSRWLockExclusive(&s_ToastLock);
+            s_ToastPending = std::move(px);
+            ReleaseSRWLockExclusive(&s_ToastLock);
+            s_ToastNew.store(true, std::memory_order_release);
+            s_ToastShowMs.store(showMs < 2000 ? 2000 : showMs);
+            s_ToastStartQpc.store(-1, std::memory_order_release); // the clock starts at the next presented frame
+        }
+        SelectObject(dc, oldBmp);
+        DeleteObject(bmp);
+    }
+    SelectObject(dc, oldFont);
+    if (font) DeleteObject(font);
+    DeleteDC(dc);
 }
 
 void InstallGrabOverlay(bool haveActionHook, bool havePresentHook) noexcept {
