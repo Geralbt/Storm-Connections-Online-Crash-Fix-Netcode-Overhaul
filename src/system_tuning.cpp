@@ -419,6 +419,69 @@ uint32_t __fastcall hk_NuccGetTimeMs() {
     return oNuccGetTimeMs ? oNuccGetTimeMs() : 0U;
 }
 
+// ---- [FpsFix] frame-time ring of the presented frames (median FPS, robust against single hitches) ----------------
+namespace {
+constexpr uint32_t kFpsRingSize = 32; // ~0.5 s at 60 FPS: a hitch needs to last >50% of it to count
+float     s_FpsRingMs[kFpsRingSize] = {};
+uint32_t  s_FpsRingCount    = 0;
+int64_t   s_FpsLastPresent  = 0;
+SRWLOCK   s_FpsRingLock     = SRWLOCK_INIT;
+
+int64_t FpsQpcFreq() noexcept {
+    static int64_t freq = 0;
+    if (freq == 0) {
+        LARGE_INTEGER f{};
+        QueryPerformanceFrequency(&f);
+        freq = f.QuadPart ? f.QuadPart : 1;
+    }
+    return freq;
+}
+
+void NotePresentForFps() noexcept {
+    LARGE_INTEGER now{};
+    QueryPerformanceCounter(&now);
+    AcquireSRWLockExclusive(&s_FpsRingLock);
+    if (s_FpsLastPresent != 0) {
+        const double ms = static_cast<double>(now.QuadPart - s_FpsLastPresent) * 1000.0 / static_cast<double>(FpsQpcFreq());
+        if (ms > 0.0 && ms < 1000.0) {
+            s_FpsRingMs[s_FpsRingCount % kFpsRingSize] = static_cast<float>(ms);
+            ++s_FpsRingCount;
+        }
+    }
+    s_FpsLastPresent = now.QuadPart;
+    ReleaseSRWLockExclusive(&s_FpsRingLock);
+}
+} // namespace
+
+bool GetSmoothedPresentFps(float* outFps) noexcept {
+    float    copy[kFpsRingSize];
+    uint32_t n = 0;
+    LARGE_INTEGER now{};
+    QueryPerformanceCounter(&now);
+    AcquireSRWLockShared(&s_FpsRingLock);
+    const bool fresh = s_FpsLastPresent != 0 &&
+                       static_cast<double>(now.QuadPart - s_FpsLastPresent) * 1000.0 / static_cast<double>(FpsQpcFreq()) < 250.0;
+    n = (s_FpsRingCount < kFpsRingSize) ? s_FpsRingCount : kFpsRingSize;
+    for (uint32_t i = 0; i < n; ++i) copy[i] = s_FpsRingMs[i];
+    ReleaseSRWLockShared(&s_FpsRingLock);
+    if (!fresh || n < 12) return false;
+
+    // Median frame time (insertion sort of at most 32 values).
+    for (uint32_t i = 1; i < n; ++i) {
+        const float v = copy[i];
+        uint32_t    j = i;
+        while (j > 0 && copy[j - 1] > v) {
+            copy[j] = copy[j - 1];
+            --j;
+        }
+        copy[j] = v;
+    }
+    const float medianMs = (n & 1) ? copy[n / 2] : 0.5f * (copy[n / 2 - 1] + copy[n / 2]);
+    if (medianMs <= 0.0f) return false;
+    *outFps = 1000.0f / medianMs;
+    return true;
+}
+
 void __fastcall hk_NuccD3D11Present(void* pNuccD3D11) {
     ApplyRenderThreadMmcssBoostOnce();
 
@@ -475,7 +538,11 @@ void __fastcall hk_NuccD3D11Present(void* pNuccD3D11) {
         }
     }
 
+    // [GrabPic] picture on top of the finished frame (does nothing unless a grab picture is on screen).
+    GrabOverlayOnPresent(pNuccD3D11);
+
     oNuccD3D11Present(pNuccD3D11);
+    NotePresentForFps();
 
     if (usePrecisionPacer) {
         if (bypassedVsync) {

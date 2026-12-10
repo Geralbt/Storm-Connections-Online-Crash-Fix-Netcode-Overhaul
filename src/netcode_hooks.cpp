@@ -1294,6 +1294,48 @@ int32_t __fastcall hk_ChangeActionCore(void* ch, int32_t action, int32_t force, 
     if (GameTraceOnline()) {
         RecordLeaderAction(ch, action, curBefore, force, rc, caller);
     }
+    if (GrabOverlayWants(action, curBefore)) {
+        GrabOverlayOnChangeAction(ch, LeaderTeamOf(ch), action, curBefore, force, rc);
+    }
+    return rc;
+}
+
+// ============================================================================
+// [FpsFix] One slow frame must not switch the whole lobby to 30 FPS
+//
+// ccNetCommunicateUserInfo's per-frame task (+0x624C70) stores 1 / (duration of the LAST frame) in [this+0x3C].
+// SendMyFPSSetting (+0x624300) and the Endless/League lobby (ccNetEndlessMatchLobbyState_New::CtrlState_InAnm,
+// +0x102DD0) turn that single sample into the "this PC can run 60 FPS" flag: fps / 30 < 1.4 (below 42 FPS) -> 0.
+// ccSceneBattleModeRootBase::Initialize then runs EVERY battle of the session at 30 FPS if ANY member sent 0.
+// So one hitch (alt-tab, overlay, stream encoder, VPN, loading) at the wrong moment on any of the 8 PCs turns the
+// next battles into 30 FPS for everybody ("after the 3rd restart of the parallel battle it became 30 frames").
+// Fix: after the game's update, replace [this+0x3C] with the MEDIAN FPS of the last 32 presented frames
+// (system_tuning.cpp). A PC that really runs below 42 FPS still reports 30; a single spike no longer does.
+// ============================================================================
+constexpr uintptr_t kRva_UserInfoUpdate          = 0x0624C70;
+constexpr uint8_t   kPrologue_UserInfoUpdate[]   = { 0x48, 0x89, 0x5C, 0x24, 0x10, 0x48, 0x89, 0x6C, 0x24, 0x18, 0x48, 0x89, 0x74, 0x24, 0x20, 0x57 };
+constexpr size_t    kUserInfo_InstantFps         = 0x3C;
+constexpr float     kGameFps60Threshold          = 42.0f; // fps / 30 >= 1.4
+
+using fnUserInfoUpdate_t = uintptr_t(__fastcall*)(void* self, void* a2, void* a3, void* a4);
+fnUserInfoUpdate_t oUserInfoUpdate = nullptr;
+std::atomic<uint32_t> s_FpsFixSaves{0};
+
+uintptr_t __fastcall hk_UserInfoUpdate(void* self, void* a2, void* a3, void* a4) {
+    const uintptr_t rc = oUserInfoUpdate(self, a2, a3, a4);
+    float smooth = 0.0f;
+    if (self && GetSmoothedPresentFps(&smooth)) {
+        float* pFps = reinterpret_cast<float*>(static_cast<uint8_t*>(self) + kUserInfo_InstantFps);
+        const float instant = *pFps; // written by the game a moment ago
+        *pFps = smooth;
+        if (instant < kGameFps60Threshold && smooth >= kGameFps60Threshold) {
+            const uint32_t n = s_FpsFixSaves.fetch_add(1) + 1;
+            if (n <= 10 || (n % 200) == 0) {
+                LogNetcode("[FpsFix] #%u slow frame: game measured %.1f FPS (would report '30 FPS PC' -> lobby battles at 30 FPS); reporting the median %.1f FPS instead.",
+                           n, static_cast<double>(instant), static_cast<double>(smooth));
+            }
+        }
+    }
     return rc;
 }
 
@@ -2029,6 +2071,9 @@ bool VerifyAndInstallHook(const HookDescriptor& desc) {
 void InitializeNetcodeHooks() {
     using namespace StormInternal;
 
+    // [Update] count this start of a freshly auto-installed version before any hook (crash-at-start rollback).
+    AutoUpdateBootCheck();
+
     QueryPerformanceFrequency(&g_QpcFreq);
     g_BaseAddress = reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
     LogNetcode("[Init] NSUNSC.exe ImageBase = 0x%llX", static_cast<unsigned long long>(g_BaseAddress));
@@ -2296,6 +2341,7 @@ void InitializeNetcodeHooks() {
             { "ccUiFlash::InvokeMethod (round HUD trace)",  kRva_UiInvokeMethod,     kPrologue_UiInvokeMethod,     sizeof(kPrologue_UiInvokeMethod),     reinterpret_cast<LPVOID>(&hk_UiInvoke),           reinterpret_cast<LPVOID*>(&oUiInvoke) },
             { "CtrlAct BETWEEN_ROUND_LOSER (RoundFix)",     kRva_BetweenRoundLoserAct, kPrologue_BetweenRoundLoserAct, sizeof(kPrologue_BetweenRoundLoserAct), reinterpret_cast<LPVOID>(&hk_BetweenRoundLoserAct), reinterpret_cast<LPVOID*>(&oBetweenRoundLoserAct) },
             { "ccPlayer::ChangeAction (RoundDiag)",         kRva_ChangeActionCore,   kPrologue_ChangeActionCore,   sizeof(kPrologue_ChangeActionCore),   reinterpret_cast<LPVOID>(&hk_ChangeActionCore),   reinterpret_cast<LPVOID*>(&oChangeActionCore) },
+            { "ccNetCommunicateUserInfo::Update (FpsFix)",  kRva_UserInfoUpdate,     kPrologue_UserInfoUpdate,     sizeof(kPrologue_UserInfoUpdate),     reinterpret_cast<LPVOID>(&hk_UserInfoUpdate),     reinterpret_cast<LPVOID*>(&oUserInfoUpdate) },
         };
         expectedCount += static_cast<int>(std::size(traceHooks));
         for (const auto& h : traceHooks) {
@@ -2303,7 +2349,7 @@ void InitializeNetcodeHooks() {
                 ++installedCount;
             }
         }
-        LogNetcode("[LeagueFix] Build 7: FileDump (see [FileDump]) | InputFix (two opposite directions -> neutral on both PCs, keyboard desync) ON | parallel-group delay agreement ON (broadcast sender checked) | RoundsFix (rounds-to-win = 2 on every PC) ON | RoundFix (get-up rescue) %s | game trace .rdata=[+0x%llX..+0x%llX)",
+        LogNetcode("[LeagueFix] Build 11: AutoUpdate (see [Update]) | FpsFix (one slow frame no longer forces 30 FPS, see [FpsFix]) | GrabPic (see [GrabPic]) | FileDump/FileMod (see [FileDump] [FileMod]) | InputFix (two opposite directions -> neutral on both PCs, keyboard desync) ON | parallel-group delay agreement ON (broadcast sender checked) | RoundsFix (rounds-to-win = 2 on every PC) ON | RoundFix (get-up rescue) %s | game trace .rdata=[+0x%llX..+0x%llX)",
                    oBetweenRoundLoserAct ? "ON" : "OFF (hook failed)",
                    static_cast<unsigned long long>(s_RdataBegin ? s_RdataBegin - g_BaseAddress : 0),
                    static_cast<unsigned long long>(s_RdataEnd ? s_RdataEnd - g_BaseAddress : 0));
@@ -2311,7 +2357,9 @@ void InitializeNetcodeHooks() {
 
     InstallLobbyWaitDeadlockHooks(&installedCount, &expectedCount);
     InstallFileModHooks(&installedCount, &expectedCount);
+    InstallGrabOverlay(oChangeActionCore != nullptr, oNuccD3D11Present != nullptr);
     LogNetcode("[Init] %d/%d .pdata-verified hooks active.", installedCount, expectedCount);
+    StartAutoUpdate();
     ApplyProcessGamingBoost();
     ApplyWifiGamingLowLatencyMode(true);
 }
