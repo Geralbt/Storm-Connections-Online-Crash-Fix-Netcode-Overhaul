@@ -1,0 +1,152 @@
+name: Build & Release
+
+on:
+  push:
+    branches: [ main ]
+    tags:
+      - 'v*'
+      - '[0-9]+*'
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build d3dcompiler_47.dll (x64 Release)
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout (with MinHook submodule)
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Resolve version
+        id: version
+        shell: pwsh
+        run: |
+          if ($env:GITHUB_REF_TYPE -eq 'tag') {
+            $version    = $env:GITHUB_REF_NAME
+            $relversion = $env:GITHUB_REF_NAME   # release build: baked into the DLL, used by the auto-updater
+          } else {
+            $version    = "dev-$($env:GITHUB_SHA.Substring(0, 7))"
+            $relversion = ''                     # test build: only reports new releases, never replaces itself
+          }
+          "version=$version"       >> $env:GITHUB_OUTPUT
+          "relversion=$relversion" >> $env:GITHUB_OUTPUT
+
+      - name: Configure (CMake, MSVC x64)
+        shell: pwsh
+        env:
+          REL_VERSION: ${{ steps.version.outputs.relversion }}
+          UPDATE_REPO: ${{ github.repository }}
+        run: cmake -S . -B build -A x64 "-DSTORM_MOD_VERSION=$env:REL_VERSION" "-DSTORM_UPDATE_REPO=$env:UPDATE_REPO"
+
+      - name: Build (Release)
+        run: cmake --build build --config Release --parallel
+
+      - name: Package
+        id: package
+        shell: pwsh
+        run: |
+          $version = '${{ steps.version.outputs.version }}'
+          $pkgName = "StormConnections_Netcode_$version"
+          $pkgDir  = Join-Path 'dist' $pkgName
+          New-Item -ItemType Directory -Force -Path $pkgDir | Out-Null
+
+          Copy-Item 'build/Release/d3dcompiler_47.dll' $pkgDir
+          Copy-Item 'netcode_config.ini'               $pkgDir
+          Copy-Item 'README.md'                        $pkgDir
+          Copy-Item 'CHANGELOG.md'                     $pkgDir
+          Copy-Item 'LICENSE'                          $pkgDir
+          Copy-Item 'NOTICE.md'                        $pkgDir
+
+          $zip = "dist/$pkgName.zip"
+          Compress-Archive -Path "$pkgDir/*" -DestinationPath $zip -Force
+
+          $hash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
+          "$hash  $pkgName.zip" | Out-File -Encoding ascii "$zip.sha256"
+          $dllHash = (Get-FileHash "$pkgDir/d3dcompiler_47.dll" -Algorithm SHA256).Hash.ToLower()
+          # Checksum file the auto-updater verifies before it installs a release.
+          "$dllHash  d3dcompiler_47.dll" | Out-File -Encoding ascii "$pkgDir/d3dcompiler_47.dll.sha256"
+
+          # Game files for the auto-updater: everything in game_files/mods/... and game_files/mod_overlay/...
+          # becomes a release asset, listed in game_files_manifest.txt ("sha256 size asset relative/path").
+          $gfOut = 'dist/gamefiles'
+          New-Item -ItemType Directory -Force -Path $gfOut | Out-Null
+          $gfLines = New-Object System.Collections.Generic.List[string]
+          if (Test-Path 'game_files') {
+            $gfRoot = (Resolve-Path 'game_files').Path
+            $i = 0
+            foreach ($f in (Get-ChildItem 'game_files' -Recurse -File | Sort-Object FullName)) {
+              $rel = $f.FullName.Substring($gfRoot.Length + 1).Replace('\','/')
+              if ($rel -notmatch '^(mods|mod_overlay)/') { continue }
+              $i++
+              $asset = 'gf_{0:D3}_{1}' -f $i, ($f.Name -replace '[^A-Za-z0-9._-]', '_')
+              Copy-Item $f.FullName (Join-Path $gfOut $asset)
+              $h = (Get-FileHash $f.FullName -Algorithm SHA256).Hash.ToLower()
+              $gfLines.Add("$h $($f.Length) $asset $rel")
+            }
+          }
+          [System.IO.File]::WriteAllText((Join-Path (Get-Location) "$gfOut/game_files_manifest.txt"), (($gfLines -join "`n") + "`n"))
+          Write-Host "Game files for the release: $($gfLines.Count)"
+
+          "zip=$zip"         >> $env:GITHUB_OUTPUT
+          "pkgdir=$pkgDir"   >> $env:GITHUB_OUTPUT
+          "dllhash=$dllHash" >> $env:GITHUB_OUTPUT
+          "ziphash=$hash"    >> $env:GITHUB_OUTPUT
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: StormConnections_Netcode_${{ steps.version.outputs.version }}
+          path: ${{ steps.package.outputs.pkgdir }}
+
+      - name: Extract release notes from CHANGELOG.md
+        if: github.ref_type == 'tag'
+        shell: pwsh
+        env:
+          DLL_HASH: ${{ steps.package.outputs.dllhash }}
+          ZIP_HASH: ${{ steps.package.outputs.ziphash }}
+        run: |
+          $tag     = $env:GITHUB_REF_NAME
+          $version = $tag.TrimStart('v')
+          $lines   = Get-Content 'CHANGELOG.md' -Encoding utf8
+          $notes   = New-Object System.Collections.Generic.List[string]
+          $inside  = $false
+          foreach ($line in $lines) {
+            if ($line -match '^## \[?v?([0-9][^\] ]*)') {
+              if ($inside) { break }
+              if ($Matches[1] -eq $version) { $inside = $true; continue }
+            }
+            if ($inside) { $notes.Add($line) }
+          }
+          if ($notes.Count -eq 0) { $notes.Add("Release $tag") }
+          $notes.Add('')
+          $notes.Add('---')
+          $notes.Add('')
+          $notes.Add('### Sommes de contrôle (SHA-256)')
+          $notes.Add('')
+          $notes.Add('| Fichier | SHA-256 |')
+          $notes.Add('| :--- | :--- |')
+          $notes.Add("| ``d3dcompiler_47.dll`` | ``$($env:DLL_HASH)`` |")
+          $notes.Add("| ``StormConnections_Netcode_$tag.zip`` | ``$($env:ZIP_HASH)`` |")
+          $notes -join "`n" | Out-File -Encoding utf8 'RELEASE_NOTES.md'
+
+      - name: Publish GitHub Release
+        if: github.ref_type == 'tag'
+        uses: softprops/action-gh-release@v2
+        with:
+          name: Storm Connections Netcode ${{ github.ref_name }}
+          body_path: RELEASE_NOTES.md
+          files: |
+            ${{ steps.package.outputs.zip }}
+            ${{ steps.package.outputs.zip }}.sha256
+            ${{ steps.package.outputs.pkgdir }}/d3dcompiler_47.dll
+            ${{ steps.package.outputs.pkgdir }}/d3dcompiler_47.dll.sha256
+            dist/gamefiles/*
+            ${{ steps.package.outputs.pkgdir }}/netcode_config.ini
+          make_latest: true

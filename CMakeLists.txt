@@ -26,6 +26,8 @@ add_library(d3dcompiler_47 SHARED
     src/packet_redundancy.cpp
     src/netcode_hooks.cpp
     src/file_mods.cpp
+    src/grab_overlay.cpp
+    src/auto_update.cpp
     d3dcompiler_47.def
 )
 
@@ -41,6 +43,18 @@ target_link_libraries(d3dcompiler_47 PRIVATE
     minhook
     ws2_32
     user32
+    ole32
+    winhttp
+    bcrypt
+)
+
+# [Update] Release tag + repository for the auto-updater (set by .github/workflows/build-release.yml).
+# Empty STORM_MOD_VERSION = test build: it only reports newer releases and never replaces itself.
+set(STORM_MOD_VERSION "" CACHE STRING "Release tag baked into the DLL for the auto-updater (empty = test build)")
+set(STORM_UPDATE_REPO "" CACHE STRING "GitHub owner/repo the auto-updater checks for releases")
+target_compile_definitions(d3dcompiler_47 PRIVATE
+    STORM_MOD_VERSION="${STORM_MOD_VERSION}"
+    STORM_UPDATE_REPO="${STORM_UPDATE_REPO}"
 )
 
 set_target_properties(d3dcompiler_47 PROPERTIES
