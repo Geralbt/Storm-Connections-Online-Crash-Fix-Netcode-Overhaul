@@ -24,22 +24,29 @@ jobs:
         with:
           submodules: recursive
 
-      - name: Configure (CMake, MSVC x64)
-        run: cmake -S . -B build -A x64
-
-      - name: Build (Release)
-        run: cmake --build build --config Release --parallel
-
       - name: Resolve version
         id: version
         shell: pwsh
         run: |
           if ($env:GITHUB_REF_TYPE -eq 'tag') {
-            $version = $env:GITHUB_REF_NAME
+            $version    = $env:GITHUB_REF_NAME
+            $relversion = $env:GITHUB_REF_NAME   # release build: baked into the DLL, used by the auto-updater
           } else {
-            $version = "dev-$($env:GITHUB_SHA.Substring(0, 7))"
+            $version    = "dev-$($env:GITHUB_SHA.Substring(0, 7))"
+            $relversion = ''                     # test build: only reports new releases, never replaces itself
           }
-          "version=$version" >> $env:GITHUB_OUTPUT
+          "version=$version"       >> $env:GITHUB_OUTPUT
+          "relversion=$relversion" >> $env:GITHUB_OUTPUT
+
+      - name: Configure (CMake, MSVC x64)
+        shell: pwsh
+        env:
+          REL_VERSION: ${{ steps.version.outputs.relversion }}
+          UPDATE_REPO: ${{ github.repository }}
+        run: cmake -S . -B build -A x64 "-DSTORM_MOD_VERSION=$env:REL_VERSION" "-DSTORM_UPDATE_REPO=$env:UPDATE_REPO"
+
+      - name: Build (Release)
+        run: cmake --build build --config Release --parallel
 
       - name: Package
         id: package
@@ -63,6 +70,29 @@ jobs:
           $hash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
           "$hash  $pkgName.zip" | Out-File -Encoding ascii "$zip.sha256"
           $dllHash = (Get-FileHash "$pkgDir/d3dcompiler_47.dll" -Algorithm SHA256).Hash.ToLower()
+          # Checksum file the auto-updater verifies before it installs a release.
+          "$dllHash  d3dcompiler_47.dll" | Out-File -Encoding ascii "$pkgDir/d3dcompiler_47.dll.sha256"
+
+          # Game files for the auto-updater: everything in game_files/mods/... and game_files/mod_overlay/...
+          # becomes a release asset, listed in game_files_manifest.txt ("sha256 size asset relative/path").
+          $gfOut = 'dist/gamefiles'
+          New-Item -ItemType Directory -Force -Path $gfOut | Out-Null
+          $gfLines = New-Object System.Collections.Generic.List[string]
+          if (Test-Path 'game_files') {
+            $gfRoot = (Resolve-Path 'game_files').Path
+            $i = 0
+            foreach ($f in (Get-ChildItem 'game_files' -Recurse -File | Sort-Object FullName)) {
+              $rel = $f.FullName.Substring($gfRoot.Length + 1).Replace('\','/')
+              if ($rel -notmatch '^(mods|mod_overlay)/') { continue }
+              $i++
+              $asset = 'gf_{0:D3}_{1}' -f $i, ($f.Name -replace '[^A-Za-z0-9._-]', '_')
+              Copy-Item $f.FullName (Join-Path $gfOut $asset)
+              $h = (Get-FileHash $f.FullName -Algorithm SHA256).Hash.ToLower()
+              $gfLines.Add("$h $($f.Length) $asset $rel")
+            }
+          }
+          [System.IO.File]::WriteAllText((Join-Path (Get-Location) "$gfOut/game_files_manifest.txt"), (($gfLines -join "`n") + "`n"))
+          Write-Host "Game files for the release: $($gfLines.Count)"
 
           "zip=$zip"         >> $env:GITHUB_OUTPUT
           "pkgdir=$pkgDir"   >> $env:GITHUB_OUTPUT
@@ -116,5 +146,7 @@ jobs:
             ${{ steps.package.outputs.zip }}
             ${{ steps.package.outputs.zip }}.sha256
             ${{ steps.package.outputs.pkgdir }}/d3dcompiler_47.dll
+            ${{ steps.package.outputs.pkgdir }}/d3dcompiler_47.dll.sha256
+            dist/gamefiles/*
             ${{ steps.package.outputs.pkgdir }}/netcode_config.ini
           make_latest: true
