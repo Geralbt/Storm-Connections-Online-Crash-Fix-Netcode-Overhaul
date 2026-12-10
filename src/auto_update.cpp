@@ -28,6 +28,8 @@
 // - Game files: everything in the repository folder game_files\ (only below mods\ and mod_overlay\) is published with
 //   the release (see SyncGameFiles) and copied into the game folder, so new animations / pictures reach everybody too.
 // - netcode_config.ini [General] AutoUpdate = 0 turns automatic installation off (the check is still logged).
+// - Every game start shows the running version at the top of the screen for a few seconds (ShowVersion = 0 in
+//   [General] hides it); after a download the player is asked to restart the game.
 // ============================================================================
 
 #ifndef WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY
@@ -59,18 +61,21 @@ constexpr wchar_t kStateSection[] = L"Update";
 
 // On-screen messages (Russian; \u escapes so the source encoding does not matter).
 const wchar_t kToastUpdatedA[] = L"\u041c\u043e\u0434 Storm \u043e\u0431\u043d\u043e\u0432\u043b\u0451\u043d \u0434\u043e \u0432\u0435\u0440\u0441\u0438\u0438 ";
-const wchar_t kToastUpdatedB[] = L".\n\u041f\u0435\u0440\u0435\u0437\u0430\u043f\u0443\u0441\u0442\u0438\u0442\u0435 \u0438\u0433\u0440\u0443, \u0447\u0442\u043e\u0431\u044b \u043e\u0431\u043d\u043e\u0432\u043b\u0435\u043d\u0438\u0435 \u0437\u0430\u0440\u0430\u0431\u043e\u0442\u0430\u043b\u043e.";
+const wchar_t kToastUpdatedB[] = L".\n\u041f\u043e\u0436\u0430\u043b\u0443\u0439\u0441\u0442\u0430, \u043f\u0435\u0440\u0435\u0437\u0430\u0439\u0434\u0438\u0442\u0435 \u0432 \u0438\u0433\u0440\u0443, \u0447\u0442\u043e\u0431\u044b \u043e\u043d\u0430 \u0437\u0430\u0440\u0430\u0431\u043e\u0442\u0430\u043b\u0430.";
 const wchar_t kToastFilesA[] = L"\u0417\u0430\u0433\u0440\u0443\u0436\u0435\u043d\u044b \u043d\u043e\u0432\u044b\u0435 \u0444\u0430\u0439\u043b\u044b \u043c\u043e\u0434\u043e\u0432: ";
-const wchar_t kToastFilesB[] = L".\n\u041f\u0435\u0440\u0435\u0437\u0430\u043f\u0443\u0441\u0442\u0438\u0442\u0435 \u0438\u0433\u0440\u0443, \u0447\u0442\u043e\u0431\u044b \u043e\u043d\u0438 \u0437\u0430\u0440\u0430\u0431\u043e\u0442\u0430\u043b\u0438.";
+const wchar_t kToastFilesB[] = L".\n\u041f\u043e\u0436\u0430\u043b\u0443\u0439\u0441\u0442\u0430, \u043f\u0435\u0440\u0435\u0437\u0430\u0439\u0434\u0438\u0442\u0435 \u0432 \u0438\u0433\u0440\u0443, \u0447\u0442\u043e\u0431\u044b \u043e\u043d\u0438 \u0437\u0430\u0440\u0430\u0431\u043e\u0442\u0430\u043b\u0438.";
 const wchar_t kToastRunningA[] = L"\u041c\u043e\u0434 Storm \u043e\u0431\u043d\u043e\u0432\u043b\u0451\u043d: \u0440\u0430\u0431\u043e\u0442\u0430\u0435\u0442 \u0432\u0435\u0440\u0441\u0438\u044f ";
 const wchar_t kToastRollbackA[] = L"\u0412\u0435\u0440\u0441\u0438\u044f ";
 const wchar_t kToastRollbackB[] = L" \u043d\u0435 \u0437\u0430\u043f\u0443\u0441\u0442\u0438\u043b\u0430\u0441\u044c, \u0432\u043e\u0437\u0432\u0440\u0430\u0449\u0435\u043d\u0430 \u043f\u0440\u043e\u0448\u043b\u0430\u044f.\n\u041f\u0435\u0440\u0435\u0437\u0430\u043f\u0443\u0441\u0442\u0438\u0442\u0435 \u0438\u0433\u0440\u0443.";
+const wchar_t kToastVersionA[] = L"\u041c\u043e\u0434 Storm: \u0432\u0435\u0440\u0441\u0438\u044f ";
+const wchar_t kToastTestBuild[] = L"\u041c\u043e\u0434 Storm: \u0442\u0435\u0441\u0442\u043e\u0432\u0430\u044f \u0441\u0431\u043e\u0440\u043a\u0430\n(\u0441\u0430\u043c\u0430 \u043d\u0435 \u043e\u0431\u043d\u043e\u0432\u043b\u044f\u0435\u0442\u0441\u044f)";
 
 std::wstring s_DllPath;
 std::wstring s_Dir;
 std::wstring s_StatePath;
 std::wstring s_ConfigPath;
 bool         s_AutoInstall   = true;
+bool         s_ShowVersion   = true;  // netcode_config.ini [General] ShowVersion (start message)
 bool         s_PendingVerify = false;
 ULONGLONG    s_StartTick     = 0;
 
@@ -666,9 +671,9 @@ void CheckForUpdate() {
     }
     const int filesChanged = SyncGameFiles(rel.body, tag);
     if (dllInstalled) {
-        ShowModToast((std::wstring(kToastUpdatedA) + Widen(tag) + kToastUpdatedB).c_str(), 15000);
+        ShowModToast((std::wstring(kToastUpdatedA) + Widen(tag) + kToastUpdatedB).c_str(), 20000);
     } else if (filesChanged > 0) {
-        ShowModToast((std::wstring(kToastFilesA) + std::to_wstring(filesChanged) + kToastFilesB).c_str(), 15000);
+        ShowModToast((std::wstring(kToastFilesA) + std::to_wstring(filesChanged) + kToastFilesB).c_str(), 20000);
     }
 }
 
@@ -689,6 +694,20 @@ DWORD WINAPI UpdaterThread(LPVOID) {
     return 0;
 }
 
+// Message at every game start: which version runs (ShowVersion = 0 in netcode_config.ini hides it).
+// The first start after an automatic update always says so, even with ShowVersion = 0.
+void ShowStartToast(bool justUpdated) noexcept {
+    if (kModVersion[0] == '\0') {
+        if (s_ShowVersion) ShowModToast(kToastTestBuild, 7000);
+        return;
+    }
+    if (justUpdated) {
+        ShowModToast((std::wstring(kToastRunningA) + Widen(kModVersion)).c_str(), 10000);
+    } else if (s_ShowVersion) {
+        ShowModToast((std::wstring(kToastVersionA) + Widen(kModVersion)).c_str(), 6000);
+    }
+}
+
 } // namespace
 
 // Called first thing in InitializeNetcodeHooks (before any hook), so a version that crashes while starting is counted.
@@ -703,15 +722,20 @@ void AutoUpdateBootCheck() noexcept {
     s_ConfigPath = s_Dir + L"\\netcode_config.ini";
     s_AutoInstall = GetPrivateProfileIntW(L"General", L"AutoUpdate", 1, s_ConfigPath.c_str()) != 0;
 
+    s_ShowVersion = GetPrivateProfileIntW(L"General", L"ShowVersion", 1, s_ConfigPath.c_str()) != 0;
+
     const std::string installed = Narrow(StateGet(L"Installed"));
-    if (kModVersion[0] == '\0' || installed != kModVersion || StateGetInt(L"Verified", 1) != 0) return;
+    if (kModVersion[0] == '\0' || installed != kModVersion || StateGetInt(L"Verified", 1) != 0) {
+        ShowStartToast(false);
+        return;
+    }
 
     const int boots = StateGetInt(L"Boots", 0) + 1;
     StateSetInt(L"Boots", boots);
     if (boots <= kMaxUnstableBoots) {
         s_PendingVerify = true;
         LogNetcode("[Update] Release %s: start %d after the update (confirmed after %lu s of running).", kModVersion, boots, kStableAfterMs / 1000);
-        if (boots == 1) ShowModToast((std::wstring(kToastRunningA) + Widen(kModVersion)).c_str(), 8000);
+        ShowStartToast(boots == 1);
         return;
     }
 
@@ -722,6 +746,7 @@ void AutoUpdateBootCheck() noexcept {
         LogNetcode("[Update] Release %s did not run 60 s in %d starts, but there is no d3dcompiler_47.dll.old to go back to.", kModVersion,
                    boots - 1);
         StateSetInt(L"Verified", 1);
+        ShowStartToast(false);
         return;
     }
     if (MoveFileExW(s_DllPath.c_str(), badPath.c_str(), MOVEFILE_REPLACE_EXISTING) && MoveFileExW(oldPath.c_str(), s_DllPath.c_str(), 0)) {
@@ -734,6 +759,7 @@ void AutoUpdateBootCheck() noexcept {
         ShowModToast((std::wstring(kToastRollbackA) + Widen(kModVersion) + kToastRollbackB).c_str(), 15000);
     } else {
         LogNetcode("[Update] Rollback of release %s failed (error %lu).", kModVersion, GetLastError());
+        ShowStartToast(false);
     }
 }
 
