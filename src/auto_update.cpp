@@ -694,18 +694,66 @@ DWORD WINAPI UpdaterThread(LPVOID) {
     return 0;
 }
 
-// Message at every game start: which version runs (ShowVersion = 0 in netcode_config.ini hides it).
+// Optional greeting from mod_overlay\start_message.txt (UTF-8, comes with the game files, so the author can change it
+// for everybody with a release). Shown above the version line; empty or missing file = no greeting.
+std::wstring ReadStartMessage() {
+    const std::wstring path = s_Dir + L"\\mod_overlay\\start_message.txt";
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                           FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return {};
+    char  buf[2048];
+    DWORD got = 0;
+    const BOOL ok = ReadFile(h, buf, sizeof(buf), &got, nullptr);
+    CloseHandle(h);
+    if (!ok || got == 0) return {};
+    std::string text(buf, got);
+    if (text.size() >= 3 && static_cast<unsigned char>(text[0]) == 0xEF && static_cast<unsigned char>(text[1]) == 0xBB &&
+        static_cast<unsigned char>(text[2]) == 0xBF) {
+        text.erase(0, 3); // UTF-8 BOM (Notepad)
+    }
+    std::string clean;
+    for (char c : text) {
+        if (c == '\r') continue;
+        if (c == '\t') c = ' ';
+        if (static_cast<unsigned char>(c) < 0x20 && c != '\n') continue;
+        clean.push_back(c);
+    }
+    while (!clean.empty() && (clean.back() == '\n' || clean.back() == ' ')) clean.pop_back();
+    size_t first = 0;
+    while (first < clean.size() && (clean[first] == '\n' || clean[first] == ' ')) ++first;
+    clean.erase(0, first);
+    if (clean.empty()) return {};
+
+    // UTF-8 (what GitHub writes); a file saved as Windows-1251 still shows correctly.
+    UINT cp = CP_UTF8;
+    int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, clean.data(), static_cast<int>(clean.size()), nullptr, 0);
+    if (n <= 0) {
+        cp = 1251;
+        n  = MultiByteToWideChar(cp, 0, clean.data(), static_cast<int>(clean.size()), nullptr, 0);
+    }
+    if (n <= 0) return {};
+    std::wstring w(static_cast<size_t>(n), L'\0');
+    MultiByteToWideChar(cp, 0, clean.data(), static_cast<int>(clean.size()), &w[0], n);
+    if (w.size() > 300) w.resize(300);
+    return w;
+}
+
+// Message at every game start: greeting (if any) + which version runs (ShowVersion = 0 in netcode_config.ini hides it).
 // The first start after an automatic update always says so, even with ShowVersion = 0.
 void ShowStartToast(bool justUpdated) noexcept {
+    if (!justUpdated && !s_ShowVersion) return;
+    std::wstring line;
     if (kModVersion[0] == '\0') {
-        if (s_ShowVersion) ShowModToast(kToastTestBuild, 7000);
-        return;
+        line = kToastTestBuild;
+    } else if (justUpdated) {
+        line = std::wstring(kToastRunningA) + Widen(kModVersion);
+    } else {
+        line = std::wstring(kToastVersionA) + Widen(kModVersion);
     }
-    if (justUpdated) {
-        ShowModToast((std::wstring(kToastRunningA) + Widen(kModVersion)).c_str(), 10000);
-    } else if (s_ShowVersion) {
-        ShowModToast((std::wstring(kToastVersionA) + Widen(kModVersion)).c_str(), 6000);
-    }
+    const std::wstring greeting = s_ShowVersion ? ReadStartMessage() : std::wstring();
+    if (!greeting.empty()) LogNetcode("[Update] Start message from mod_overlay\\start_message.txt shown (%zu characters).", greeting.size());
+    const uint32_t ms = justUpdated ? 10000 : (greeting.empty() ? 6000 : 8000);
+    ShowModToast((greeting.empty() ? line : greeting + L"\n" + line).c_str(), ms);
 }
 
 } // namespace
