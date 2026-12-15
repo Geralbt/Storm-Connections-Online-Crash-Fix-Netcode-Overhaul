@@ -91,6 +91,7 @@ struct ThreadReplace {
     void*    reader = nullptr;
     uint8_t* data   = nullptr;
     uint32_t size   = 0;
+    bool     drained = false; // the archive's own stream was read to the end (see DrainOriginal)
 };
 thread_local ThreadReplace t_Replace;
 
@@ -319,8 +320,31 @@ void WriteDumpAt(uint32_t pos, const void* src, uint32_t len) {
 
 // ---------------------------------------------------------------------------- hooks
 
+// The archive's stream is fed asynchronously (decrypt / decompress). The game always reads it to the end before
+// closing it; if we answer from our own buffer and leave it unread, it is closed while still being filled, which
+// corrupts the heap (crash later at a random place, ntdll c0000374 or NSUNSC +0x12E0Dxx). So read it all first.
+void DrainOriginal(void* reader) {
+    std::vector<uint8_t> scratch(64 * 1024);
+    uint32_t* pPos = static_cast<uint32_t*>(reader);
+    const uint32_t start = *pPos;
+    uint64_t total = 0;
+    while (!oStreamEof(reader)) {
+        const uint32_t got = oStreamRead(reader, scratch.data(), static_cast<uint32_t>(scratch.size()));
+        if (got == 0) break;
+        total += got;
+    }
+    *pPos = start;
+    if (s_ReplacesUsed.load(std::memory_order_relaxed) <= 200) {
+        LogNetcode("[FileMod] original stream drained: %llu bytes.", static_cast<unsigned long long>(total));
+    }
+}
+
 uint32_t __fastcall hk_StreamRead(void* reader, void* dst, uint32_t n) {
     if (s_ActiveReplaces.load(std::memory_order_relaxed) != 0 && t_Replace.reader == reader) {
+        if (!t_Replace.drained) {
+            t_Replace.drained = true;
+            DrainOriginal(reader);
+        }
         uint32_t* pPos = static_cast<uint32_t*>(reader);
         const uint32_t pos = *pPos;
         if (pos >= t_Replace.size || !dst) return 0;
