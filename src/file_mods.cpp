@@ -84,6 +84,7 @@ thread_local ThreadDump t_Dump;
 // [FileMod] loose replacement files (lower-case relative paths, backslashes) and the per-thread active one.
 std::vector<std::wstring> s_ModFiles;
 bool                      s_ReplaceEnabled = false;
+bool                      s_DrainEnabled = false; // mod_drain.txt next to NSUNSC.exe (see DrainOriginal)
 std::atomic<int>          s_ActiveReplaces{0};
 std::atomic<uint32_t>     s_ReplacesUsed{0};
 
@@ -323,25 +324,32 @@ void WriteDumpAt(uint32_t pos, const void* src, uint32_t len) {
 // The archive's stream is fed asynchronously (decrypt / decompress). The game always reads it to the end before
 // closing it; if we answer from our own buffer and leave it unread, it is closed while still being filled, which
 // corrupts the heap (crash later at a random place, ntdll c0000374 or NSUNSC +0x12E0Dxx). So read it all first.
+//
+// The game's read waits until it got ALL n bytes, so asking past the end of the file hangs the game. The size is
+// asked from the stream's source (vtable slot 6, the same call the game's IsEof makes), after a first 16-byte read
+// (the game's own first read: the header). Test switch: only done when mod_drain.txt exists next to NSUNSC.exe.
 void DrainOriginal(void* reader) {
     std::vector<uint8_t> scratch(64 * 1024);
     uint32_t* pPos = static_cast<uint32_t*>(reader);
     const uint32_t start = *pPos;
-    uint64_t total = 0;
-    while (!oStreamEof(reader)) {
-        const uint32_t got = oStreamRead(reader, scratch.data(), static_cast<uint32_t>(scratch.size()));
-        if (got == 0) break;
-        total += got;
+    if (oStreamRead(reader, scratch.data(), 16) == 16) {
+        void* source = *reinterpret_cast<void**>(static_cast<uint8_t*>(reader) + 0x18);
+        using fnSize_t = uint32_t(__fastcall*)(void*);
+        const fnSize_t sizeOf = reinterpret_cast<fnSize_t>((*reinterpret_cast<void***>(source))[6]);
+        const uint32_t size = sizeOf(source);
+        LogNetcode("[FileMod] draining original stream: %u bytes...", size);
+        while (size < (512u << 20) && *pPos < size) {
+            const uint32_t want = std::min<uint32_t>(size - *pPos, static_cast<uint32_t>(scratch.size()));
+            if (oStreamRead(reader, scratch.data(), want) != want) break;
+        }
     }
+    LogNetcode("[FileMod] original stream drained: %u bytes.", *pPos - start);
     *pPos = start;
-    if (s_ReplacesUsed.load(std::memory_order_relaxed) <= 200) {
-        LogNetcode("[FileMod] original stream drained: %llu bytes.", static_cast<unsigned long long>(total));
-    }
 }
 
 uint32_t __fastcall hk_StreamRead(void* reader, void* dst, uint32_t n) {
     if (s_ActiveReplaces.load(std::memory_order_relaxed) != 0 && t_Replace.reader == reader) {
-        if (!t_Replace.drained) {
+        if (s_DrainEnabled && !t_Replace.drained) {
             t_Replace.drained = true;
             DrainOriginal(reader);
         }
@@ -419,6 +427,10 @@ void InstallFileModHooks(int* pInstalledCount, int* pExpectedCount) noexcept {
     ScanModFolder(s_GameDir + L"\\mods", L"", 0);
     std::sort(s_ModFiles.begin(), s_ModFiles.end());
     s_ReplaceEnabled = !s_ModFiles.empty();
+    s_DrainEnabled = GetFileAttributesW((s_GameDir + L"\\mod_drain.txt").c_str()) != INVALID_FILE_ATTRIBUTES;
+    if (s_ReplaceEnabled) {
+        LogNetcode("[FileMod] Drain of original streams: %s.", s_DrainEnabled ? "ON (mod_drain.txt)" : "OFF");
+    }
 
     if (!s_DumpEnabled) {
         LogNetcode("[FileDump] OFF (no mod_dump_filter.txt next to NSUNSC.exe).");
