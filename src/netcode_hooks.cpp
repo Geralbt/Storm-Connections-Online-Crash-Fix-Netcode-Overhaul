@@ -620,6 +620,27 @@ void P2PDiagTick(ccNetFreeBattleSync* pSync) noexcept {
             }
         }
         LogNetcode("%s", line);
+
+        // Stuck at the very beginning: show which of the first frames have arrived from each battler. The first real
+        // frame of a peer is its own input delay, so different delays on the two PCs are visible here. Read only.
+        const ccNetInputBuffer* buf = pSync->m_pInputBuffer;
+        if (stallTick && buf && buf->m_currentSyncFrame < 24) {
+            char got[2][25];
+            for (int32_t p = 0; p < 2; ++p) {
+                for (int32_t f = 0; f < 24; ++f) got[p][f] = '.';
+                got[p][24] = '\0';
+            }
+            for (int32_t i = 0; i < 64; ++i) {
+                const ccNetFrameSlot& slot = buf->m_slots[i];
+                if (slot.frameNumber < 0 || slot.frameNumber >= 24) continue;
+                for (int32_t p = 0; p < 2; ++p) {
+                    if (slot.players[p].bReceived != 0) got[p][slot.frameNumber] = '#';
+                }
+            }
+            LogNetcode("[StartDiag] Stuck at frame %d: my delay=%d f, confirmed=%d, send counter=%d | frames 0..23 received: m%d [%s] m%d [%s]",
+                       buf->m_currentSyncFrame, pSync->m_netDelayFrames, buf->m_confirmedAllPlayersFrame, pSync->m_sendFrameCounter,
+                       static_cast<int>(pSync->m_memberIds[0]), got[0], static_cast<int>(pSync->m_memberIds[1]), got[1]);
+        }
     } __except (EXCEPTION_EXECUTE_HANDLER) {
     }
 }

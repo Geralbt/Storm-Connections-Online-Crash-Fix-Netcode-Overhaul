@@ -63,6 +63,7 @@ jobs:
           Copy-Item 'CHANGELOG.md'                     $pkgDir
           Copy-Item 'LICENSE'                          $pkgDir
           Copy-Item 'NOTICE.md'                        $pkgDir
+          Copy-Item 'game_files/UDALIT_MOD.bat'        $pkgDir
 
           $zip = "dist/$pkgName.zip"
           Compress-Archive -Path "$pkgDir/*" -DestinationPath $zip -Force
@@ -84,7 +85,7 @@ jobs:
             foreach ($f in (Get-ChildItem 'game_files' -Recurse -File | Sort-Object FullName)) {
               $rel = $f.FullName.Substring($gfRoot.Length + 1).Replace('\','/')
               # Same list as kExtraGameFiles in src/auto_update.cpp (additional character "Nekros").
-              $extra = @('data/patch/171/sound.cpk', 'data/ui/flash/OTHER/charicon_s/charicon_s.gfx')
+              $extra = @('data/patch/171/sound.cpk', 'data/ui/flash/OTHER/charicon_s/charicon_s.gfx', 'UDALIT_MOD.bat')
               if ($rel -notmatch '^(mods|mod_overlay)/' -and $extra -cnotcontains $rel) { continue }
               $i++
               $asset = 'gf_{0:D3}_{1}' -f $i, ($f.Name -replace '[^A-Za-z0-9._-]', '_')
@@ -151,4 +152,5 @@ jobs:
             ${{ steps.package.outputs.pkgdir }}/d3dcompiler_47.dll.sha256
             dist/gamefiles/*
             ${{ steps.package.outputs.pkgdir }}/netcode_config.ini
+            ${{ steps.package.outputs.pkgdir }}/UDALIT_MOD.bat
           make_latest: true

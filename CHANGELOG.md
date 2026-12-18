@@ -2,6 +2,11 @@
 
 Toutes les évolutions notables de ce projet sont documentées ici.
 
+## [23] - 2026-12-19
+
+- **Désinstallation en un double-clic** : `UDALIT_MOD.bat`, placé à côté de `NSUNSC.exe`, retire entièrement le mod (DLL, réglages, journaux, Nekros, `mods/`, `mod_overlay/`) vers la Corbeille et restaure les fichiers d'origine du jeu.
+- Journal `[StartDiag]` : si un combat reste bloqué sur ses premières images, indique quelles images de chaque joueur ont été reçues.
+
 ## [22] - 2026-12-19
 
 ### Nekros : personnage à part entière

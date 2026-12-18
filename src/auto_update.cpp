@@ -432,7 +432,8 @@ struct GameFile {
 // list of the character selection, which the game ships as a plain file (the original is kept as *.orig).
 constexpr char kNekrosCpk[]    = "data/patch/171/sound.cpk";
 constexpr char kSelectIcons[]  = "data/ui/flash/OTHER/charicon_s/charicon_s.gfx";
-const char* const kExtraGameFiles[] = { kNekrosCpk, kSelectIcons };
+constexpr char kUninstaller[]  = "UDALIT_MOD.bat"; // next to NSUNSC.exe: the player removes the mod with a double-click
+const char* const kExtraGameFiles[] = { kNekrosCpk, kSelectIcons, kUninstaller };
 
 bool SafeRelativePath(const std::string& rel) {
     for (const char* extra : kExtraGameFiles) {
