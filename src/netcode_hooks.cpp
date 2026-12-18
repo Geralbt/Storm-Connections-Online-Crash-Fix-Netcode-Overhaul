@@ -1732,6 +1732,7 @@ void NormalizeLobbyRoundsSetting() noexcept {
 }
 
 void __fastcall hk_CtrlBattleSync(void* pBattleBase) {
+    NekrosGuardBattleTick();
     if (!pBattleBase) {
         oCtrlBattleSync(pBattleBase);
         return;
@@ -2357,6 +2358,7 @@ void InitializeNetcodeHooks() {
 
     InstallLobbyWaitDeadlockHooks(&installedCount, &expectedCount);
     InstallFileModHooks(&installedCount, &expectedCount);
+    InstallNekrosGuard(&installedCount, &expectedCount);
     InstallGrabOverlay(oChangeActionCore != nullptr, oNuccD3D11Present != nullptr);
     LogNetcode("[Init] %d/%d .pdata-verified hooks active.", installedCount, expectedCount);
     StartAutoUpdate();

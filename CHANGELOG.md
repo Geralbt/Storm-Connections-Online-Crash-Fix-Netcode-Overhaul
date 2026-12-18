@@ -2,6 +2,14 @@
 
 Toutes les évolutions notables de ce projet sont documentées ici.
 
+## [22] - 2026-12-19
+
+### Nekros : personnage à part entière
+- Nekros ne remplace plus Shino (BORUTO) : il possède sa propre case, ses propres fichiers, sa voix et son ultime (`data/patch/171/sound.cpk`). Les anciens fichiers de `mods/` sont retirés automatiquement.
+- **Protection en ligne** : Nekros n'est sélectionnable en ligne que si tous les joueurs du salon possèdent exactement les mêmes fichiers (empreinte échangée via les données de membre du salon Steam, ignorées par le jeu d'origine). Sinon sa case est verrouillée et les équipes enregistrées utilisent un personnage normal : pas de crash ni de désynchronisation chez l'adversaire.
+- Mise à jour automatique : distribution de l'archive du personnage ; un fichier utilisé par le jeu est remplacé au démarrage suivant.
+- Première installation depuis la version 21 : **deux redémarrages du jeu** sont nécessaires (DLL, puis fichiers).
+
 ## [2.10] - 2026-11-27
 
 **Jeu requis : NARUTO X BORUTO Ultimate Ninja STORM CONNECTIONS — version 1.71 (Steam, Windows x64).**

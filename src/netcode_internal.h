@@ -336,4 +336,11 @@ bool GetSmoothedPresentFps(float* outFps) noexcept;
 void AutoUpdateBootCheck() noexcept;
 void StartAutoUpdate() noexcept;
 
+// [Nekros] (nekros_guard.cpp): the additional character is usable online only if everybody in the lobby has his files.
+void InstallNekrosGuard(int* pInstalledCount, int* pExpectedCount) noexcept;
+void NekrosGuardLobbySeen(uint64_t lobby) noexcept;              // Steam lobby of a new session member
+void NekrosGuardMatchStart() noexcept;                           // battle sync scene begins (teams are fixed)
+void NekrosGuardBattleTick() noexcept;                           // once per online battle frame
+void NekrosGuardOutgoing(uint8_t* packet, uint32_t size) noexcept; // before a reliable packet is sent
+
 } // namespace StormInternal

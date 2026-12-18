@@ -1687,6 +1687,7 @@ void __fastcall hk_SessionAddMemberToTable(void* pSessionData, const uint64_t* p
     if (!IsValidSteamId(memberSid)) {
         return;
     }
+    NekrosGuardLobbySeen(*pLobbySteamId);
 
     uint8_t* const slotsBase = pDataBytes + 0x13C;
     const int32_t  maxMember = *reinterpret_cast<const int32_t*>(pDataBytes + 0x28);

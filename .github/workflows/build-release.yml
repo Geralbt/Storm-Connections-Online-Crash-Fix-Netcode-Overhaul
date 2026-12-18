@@ -83,7 +83,9 @@ jobs:
             $i = 0
             foreach ($f in (Get-ChildItem 'game_files' -Recurse -File | Sort-Object FullName)) {
               $rel = $f.FullName.Substring($gfRoot.Length + 1).Replace('\','/')
-              if ($rel -notmatch '^(mods|mod_overlay)/') { continue }
+              # Same list as kExtraGameFiles in src/auto_update.cpp (additional character "Nekros").
+              $extra = @('data/patch/171/sound.cpk', 'data/ui/flash/OTHER/charicon_s/charicon_s.gfx')
+              if ($rel -notmatch '^(mods|mod_overlay)/' -and $extra -cnotcontains $rel) { continue }
               $i++
               $asset = 'gf_{0:D3}_{1}' -f $i, ($f.Name -replace '[^A-Za-z0-9._-]', '_')
               Copy-Item $f.FullName (Join-Path $gfOut $asset)

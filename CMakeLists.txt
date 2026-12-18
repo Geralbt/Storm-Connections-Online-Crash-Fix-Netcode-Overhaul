@@ -28,6 +28,7 @@ add_library(d3dcompiler_47 SHARED
     src/file_mods.cpp
     src/grab_overlay.cpp
     src/auto_update.cpp
+    src/nekros_guard.cpp
     d3dcompiler_47.def
 )
 

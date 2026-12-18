@@ -25,8 +25,10 @@
 // - Safety net: mod_update_state.ini counts starts of a freshly installed version. A start counts as "fine" after
 //   60 s of running. If the new version is started 3 times without ever running 60 s (crash at start-up), the
 //   previous DLL (.old) is put back and that version is remembered as bad (not installed again).
-// - Game files: everything in the repository folder game_files\ (only below mods\ and mod_overlay\) is published with
-//   the release (see SyncGameFiles) and copied into the game folder, so new animations / pictures reach everybody too.
+// - Game files: everything in the repository folder game_files\ (only below mods\ and mod_overlay\, plus the files of
+//   the additional character, see kExtraGameFiles) is published with the release (see SyncGameFiles) and copied into
+//   the game folder, so new animations / pictures reach everybody too. A file the running game keeps open is stored as
+//   *.pending and put in place at the next start, before the game opens it.
 // - netcode_config.ini [General] AutoUpdate = 0 turns automatic installation off (the check is still logged).
 // - Every game start shows the running version at the top of the screen for a few seconds (ShowVersion = 0 in
 //   [General] hides it); after a download the player is asked to restart the game.
@@ -411,10 +413,10 @@ bool InstallDll(const std::string& json, const std::string& tag) {
     return true;
 }
 
-// ---- game files (mods\..., mod_overlay\...) published with the release -------------------------------------------
+// ---- game files (mods\..., mod_overlay\..., additional character) published with the release ---------------------
 // The workflow attaches every file of the repository folder game_files\ as an asset and lists them in
 // game_files_manifest.txt:  "<sha256> <size> <asset name> <relative path>". Only paths below mods/ and mod_overlay/
-// are accepted. Files this updater installed and the release no longer lists are removed again (only if nobody
+// and the exact names in kExtraGameFiles are accepted. Files this updater installed and the release no longer lists are removed again (only if nobody
 // changed them since); the player's own other files in those folders are never touched.
 constexpr wchar_t kAssetManifest[]  = L"game_files_manifest.txt";
 constexpr size_t  kMaxGameFileBytes = 512u * 1024u * 1024u;
@@ -426,7 +428,16 @@ struct GameFile {
     std::string rel; // forward slashes
 };
 
+// The additional character "Nekros": his archive (the game mounts data/patch/<version>/sound.cpk by itself) and the icon
+// list of the character selection, which the game ships as a plain file (the original is kept as *.orig).
+constexpr char kNekrosCpk[]    = "data/patch/171/sound.cpk";
+constexpr char kSelectIcons[]  = "data/ui/flash/OTHER/charicon_s/charicon_s.gfx";
+const char* const kExtraGameFiles[] = { kNekrosCpk, kSelectIcons };
+
 bool SafeRelativePath(const std::string& rel) {
+    for (const char* extra : kExtraGameFiles) {
+        if (rel == extra) return true;
+    }
     if (rel.empty() || rel.size() > 200) return false;
     if (rel.compare(0, 5, "mods/") != 0 && rel.compare(0, 12, "mod_overlay/") != 0) return false;
     if (rel.find("..") != std::string::npos || rel.find("//") != std::string::npos || rel.back() == '/') return false;
@@ -487,6 +498,35 @@ bool Sha256OfFile(const std::wstring& path, std::string* hex, uint64_t* size) {
     return true;
 }
 
+// Puts files in place that were downloaded while the game had the old ones open. Called before the game opens them.
+void ApplyPendingGameFiles() {
+    for (const char* rel : kExtraGameFiles) {
+        const std::wstring local   = LocalPathOf(rel);
+        const std::wstring pending = local + L".pending";
+        if (GetFileAttributesW(pending.c_str()) == INVALID_FILE_ATTRIBUTES) continue;
+        if (MoveFileExW(pending.c_str(), local.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+            LogNetcode("[Update] Game file %s: the version downloaded last time is now in place.", rel);
+        } else {
+            LogNetcode("[Update] Game file %s: the downloaded version could not be put in place yet (error %lu).", rel, GetLastError());
+        }
+    }
+}
+
+// A file of the game itself: keep the original once, before the first change.
+void BackupOriginal(const std::string& rel, const std::wstring& local) {
+    if (rel == kSelectIcons) CopyFileW(local.c_str(), (local + L".orig").c_str(), TRUE);
+}
+
+// Removes a file that is no longer in the release (or puts the game's original back).
+bool RemoveGameFile(const std::string& rel, const std::wstring& local) {
+    if (rel == kSelectIcons) {
+        const std::wstring orig = local + L".orig";
+        if (GetFileAttributesW(orig.c_str()) == INVALID_FILE_ATTRIBUTES) return false;
+        return MoveFileExW(orig.c_str(), local.c_str(), MOVEFILE_REPLACE_EXISTING) != 0;
+    }
+    return DeleteFileW(local.c_str()) != 0;
+}
+
 std::vector<GameFile> ParseManifest(const std::string& text) {
     std::vector<GameFile> out;
     size_t pos = 0;
@@ -507,7 +547,7 @@ std::vector<GameFile> ParseManifest(const std::string& text) {
         f.rel   = line.substr(s3 + 1);
         f.size  = std::strtoull(line.substr(s1 + 1, s2 - s1 - 1).c_str(), nullptr, 10);
         if (f.sha.empty() || f.asset.empty() || !SafeRelativePath(f.rel)) {
-            LogNetcode("[Update] Game file entry ignored (only mods/... and mod_overlay/... with simple names): %s", line.c_str());
+            LogNetcode("[Update] Game file entry ignored (only mods/..., mod_overlay/... and known extra files): %s", line.c_str());
             continue;
         }
         out.push_back(f);
@@ -565,6 +605,12 @@ int SyncGameFiles(const std::string& json, const std::string& tag) {
         if (Sha256OfFile(local, &have, &haveSize) && have == f.sha) {
             ++unchanged;
             newList += f.sha + " " + f.rel + "\n";
+            DeleteFileW((local + L".pending").c_str()); // an older download is not needed any more
+            continue;
+        }
+        if (Sha256OfFile(local + L".pending", &have, &haveSize) && have == f.sha) {
+            ++updated; // already downloaded, waits for the next start
+            newList += f.sha + " " + f.rel + "\n";
             continue;
         }
         std::string url;
@@ -582,7 +628,16 @@ int SyncGameFiles(const std::string& json, const std::string& tag) {
         }
         CreateParentDirs(local);
         const std::wstring tmp = local + L".download";
-        if (!WriteWholeFile(tmp, d.body) || !MoveFileExW(tmp.c_str(), local.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+        BackupOriginal(f.rel, local);
+        bool placed = WriteWholeFile(tmp, d.body);
+        if (placed && !MoveFileExW(tmp.c_str(), local.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+            const DWORD e = GetLastError();
+            // The running game keeps the old file open: ApplyPendingGameFiles puts the new one in place at the next start.
+            placed = (f.rel == kNekrosCpk || f.rel == kSelectIcons) &&
+                     MoveFileExW(tmp.c_str(), (local + L".pending").c_str(), MOVEFILE_REPLACE_EXISTING);
+            if (!placed) SetLastError(e);
+        }
+        if (!placed) {
             LogNetcode("[Update] Cannot write %s (error %lu).", f.rel.c_str(), GetLastError());
             DeleteFileW(tmp.c_str());
             ++failed;
@@ -607,9 +662,11 @@ int SyncGameFiles(const std::string& json, const std::string& tag) {
         std::string have;
         uint64_t haveSize = 0;
         if (Sha256OfFile(local, &have, &haveSize) && have == old.first) {
-            if (DeleteFileW(local.c_str())) {
+            if (RemoveGameFile(old.second, local)) {
                 ++removed;
                 LogNetcode("[Update] Game file %s removed (no longer in the release).", old.second.c_str());
+            } else {
+                newList += old.first + " " + old.second + "\n"; // in use: try again next time
             }
         }
     }
@@ -769,6 +826,7 @@ void AutoUpdateBootCheck() noexcept {
     s_StatePath  = s_Dir + L"\\mod_update_state.ini";
     s_ConfigPath = s_Dir + L"\\netcode_config.ini";
     s_AutoInstall = GetPrivateProfileIntW(L"General", L"AutoUpdate", 1, s_ConfigPath.c_str()) != 0;
+    ApplyPendingGameFiles();
 
     s_ShowVersion = GetPrivateProfileIntW(L"General", L"ShowVersion", 1, s_ConfigPath.c_str()) != 0;
 

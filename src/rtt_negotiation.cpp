@@ -604,6 +604,7 @@ int32_t ComputeHostAuthoritativeTargetDelay(int32_t rttMs, int32_t minFloor, int
 // ============================================================================
 
 void __fastcall hk_SyncBase_Initialize(void* pSyncBase) {
+    NekrosGuardMatchStart();
     s_LeagueSyncScene.store(IsLeagueOrTournamentSyncScene(pSyncBase));
     const int32_t  prevMatchPeakFrame    = s_MatchPeakSyncFrame;
     const uint64_t prevMatchStallCount   = s_MatchStallsAtPeakFrame;
@@ -917,6 +918,7 @@ void __fastcall hk_SyncBase_RecvHostWorstRTT(void* pSyncBase, void* pArg2, uint8
 }
 
 int32_t __fastcall hk_NetReliableSendPacket(void* pNetCtrl, uint8_t* pPacket, uint32_t packetSize, int32_t targetId) {
+    NekrosGuardOutgoing(pPacket, packetSize);
     if (pPacket && packetSize == 0x18) {
         const uint32_t pktLen = *reinterpret_cast<const uint32_t*>(pPacket + 0x00);
         const uint8_t  chan   = pPacket[0x04];
