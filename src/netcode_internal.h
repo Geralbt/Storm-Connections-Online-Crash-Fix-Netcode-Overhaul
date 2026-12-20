@@ -72,6 +72,8 @@ void ResetPerMatchPacingState() noexcept;
 // "checkHandler" desync line (called from the game-trace hook).
 void ResetInputFixMatchState() noexcept;
 void NoteDesyncCheckLine(const char* line) noexcept;
+// [StartRepair] (packet_redundancy.cpp): a fight stuck on its first frames because the two PCs use different input delays.
+void RepairStartDelayMismatch(ccNetFreeBattleSync* pSync) noexcept;
 
 // Game internal helper function typedefs
 using fnInputBufReset_t            = void(__fastcall*)(ccNetInputBuffer* pInputBuf);

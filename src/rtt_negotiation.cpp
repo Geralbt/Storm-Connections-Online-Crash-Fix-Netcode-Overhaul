@@ -136,13 +136,17 @@ bool IsParallelGroupBattler(const ccNetFreeBattleSync* pSync) noexcept {
     return !s_HostRttBroadcastSeenForMatch.load() || HostBroadcastIsForeign(pSync);
 }
 
-// Deterministic delay shared by both StormNetcode battlers of a parallel group (no RTT-dependent input,
-// so both peers always seed the same value). ForcedDelayFrames (if set) overrides it.
-int32_t GetParallelGroupAgreedDelayFrames() noexcept {
+// [LeagueFix 3] Start delay in a parallel group: exactly what the unmodded game derives from its own worst RTT
+// (rttMs = pSync->m_worstRttMs, whoever wrote it last: the local sample or the other group's broadcast).
+// Builds 4-11 always used 4 f here, which froze every fight whose opponent did not happen to get 4 f too
+// (20 Dec logs, same opponent: worst RTT 7 ms -> 2 f vs our 4 f -> stuck; 32 ms -> 4 f vs 4 f -> fine).
+// If the two PCs still differ, RepairStartDelayMismatch (packet_redundancy.cpp) takes over the opponent's delay.
+// ForcedDelayFrames (if set) overrides it.
+int32_t GetParallelGroupStartDelayFrames(int32_t rttMs, int32_t extraOffset) noexcept {
     if (g_Config.forced_delay_frames >= 1) {
-        return std::clamp(g_Config.forced_delay_frames, 1, 16);
+        return std::clamp(g_Config.forced_delay_frames + extraOffset, 1, 16);
     }
-    return (GetEngineBattleFps() == 30) ? 2 : 4;
+    return ComputeVanillaDelayFrames(rttMs, extraOffset);
 }
 
 void ResetPerMatchRttWindows() noexcept {
@@ -442,7 +446,7 @@ int32_t ResolveTargetDelayForSync(ccNetFreeBattleSync* pSync, int32_t rttMs) {
     g_Telemetry.localIsHost.store(isHost);
     if (!isHost) {
         if (IsParallelGroupBattler(pSync)) {
-            return std::clamp(GetParallelGroupAgreedDelayFrames() + extraOffset, 1, 16);
+            return GetParallelGroupStartDelayFrames(rttMs, extraOffset);
         }
         if (g_HostHandshakeObserved.load()) {
             const int32_t negotiated = g_NegotiatedTargetDelay.load();
@@ -1145,13 +1149,13 @@ void __fastcall hk_SetupFrameSyncAndBuffers(ccNetFreeBattleSync* pSync) {
         // StormNetcode Host broadcasts in Host groups) so both peers keep deriving the same value.
         pSync->m_worstRttMs = GetSyntheticRttForFrames(targetDelay - pSync->m_extraDelayOffset);
         if (HostBroadcastIsForeign(pSync)) {
-            LogNetcode("[LeagueFix] Host RTT broadcast came from m%d, who is not in this fight [m%d,m%d] -> ignored (it belongs to the other battle group).",
+            LogNetcode("[LeagueFix] Host RTT broadcast came from m%d, who is not in this fight [m%d,m%d] (it belongs to the other battle group).",
                        s_HostRttBroadcastSenderId.load(),
                        static_cast<int32_t>(pSync->m_memberIds[0]), static_cast<int32_t>(pSync->m_memberIds[1]));
         }
-        LogNetcode("[LeagueFix] Parallel battle group (no Host RTT broadcast for this fight): agreed delay %d f for both battlers "
-                   "(local RTT %d ms alone would give %d f -> start deadlock if peers differ).",
-                   targetDelay, savedRtt, ComputeVanillaDelayFrames(savedRtt, pSync->m_extraDelayOffset));
+        LogNetcode("[LeagueFix] Parallel battle group (no Host RTT broadcast for this fight): start delay %d f "
+                   "(worst RTT %d ms, same rule as the unmodded game; see [StartRepair] if the opponent differs).",
+                   targetDelay, savedRtt);
     }
 
     if (pSync->m_netDelayFrames != targetDelay && pSync->m_pInputBuffer &&

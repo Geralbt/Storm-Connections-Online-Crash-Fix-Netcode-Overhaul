@@ -234,6 +234,8 @@ void __fastcall hk_ReceivePackets(ccNetFreeBattleSync* pSync) {
         return;
     }
 
+    RepairStartDelayMismatch(pSync);
+
     ccNetInputBuffer* pBuf = pSync->m_pInputBuffer;
 
     // Check if TryAdvanceSyncFrame (0x1410ED760) is about to succeed:
@@ -634,7 +636,8 @@ void P2PDiagTick(ccNetFreeBattleSync* pSync) noexcept {
                 const ccNetFrameSlot& slot = buf->m_slots[i];
                 if (slot.frameNumber < 0 || slot.frameNumber >= 24) continue;
                 for (int32_t p = 0; p < 2; ++p) {
-                    if (slot.players[p].bReceived != 0) got[p][slot.frameNumber] = '#';
+                    // '#' = really sampled / received, '-' = only pre-seeded by this PC (its own delay)
+                    if (slot.players[p].bReceived != 0) got[p][slot.frameNumber] = slot.players[p].optionByte ? '#' : '-';
                 }
             }
             LogNetcode("[StartDiag] Stuck at frame %d: my delay=%d f, confirmed=%d, send counter=%d | frames 0..23 received: m%d [%s] m%d [%s]",
@@ -2371,7 +2374,7 @@ void InitializeNetcodeHooks() {
                 ++installedCount;
             }
         }
-        LogNetcode("[LeagueFix] Build 11: AutoUpdate (see [Update]) | FpsFix (one slow frame no longer forces 30 FPS, see [FpsFix]) | GrabPic (see [GrabPic]) | FileDump/FileMod (see [FileDump] [FileMod]) | InputFix (two opposite directions -> neutral on both PCs, keyboard desync) ON | parallel-group delay agreement ON (broadcast sender checked) | RoundsFix (rounds-to-win = 2 on every PC) ON | RoundFix (get-up rescue) %s | game trace .rdata=[+0x%llX..+0x%llX)",
+        LogNetcode("[LeagueFix] Build 12 + StartRepair: AutoUpdate (see [Update]) | FpsFix (one slow frame no longer forces 30 FPS, see [FpsFix]) | GrabPic (see [GrabPic]) | FileDump/FileMod (see [FileDump] [FileMod]) | InputFix (two opposite directions -> neutral on both PCs, keyboard desync) ON | parallel-group delay = game rule + repair | RoundsFix (rounds-to-win = 2 on every PC) ON | RoundFix (get-up rescue) %s | game trace .rdata=[+0x%llX..+0x%llX)",
                    oBetweenRoundLoserAct ? "ON" : "OFF (hook failed)",
                    static_cast<unsigned long long>(s_RdataBegin ? s_RdataBegin - g_BaseAddress : 0),
                    static_cast<unsigned long long>(s_RdataEnd ? s_RdataEnd - g_BaseAddress : 0));

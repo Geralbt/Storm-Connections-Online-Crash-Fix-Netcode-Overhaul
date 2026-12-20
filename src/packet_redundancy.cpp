@@ -306,6 +306,43 @@ void SendAuxiliaryDatagramToBattlers(ccNetFreeBattleSync* pSync, const uint8_t* 
     }
 }
 
+// ----------------------------------------------------------------------------
+// [StartRepair] Fights that freeze on their first frames (league / tournament groups without the lobby host)
+//
+// Each PC marks frames 0..delay-1 as received for both players and really sends only from its own delay on. Without the
+// Host's RTT broadcast an unmodded opponent derives its delay from its own ping (e.g. 5 f, we use 4 f). Then one PC
+// waits for frames the other one never sends (and refuses to resend, vanilla 0x1410F244B) -> 30 s freeze, both dropped.
+// Waiting cannot solve it, so this PC takes over the delay of the opponent, which is visible: it is the first frame
+// really received from him (a real frame has optionByte 1, a pre-seeded one 0).
+//   - The frame fingerprint sent with frame N is the state at simulation frame N - delay, so the fingerprints of the
+//     frames already sampled are moved by the difference; otherwise later comparisons would report a desync.
+//   - The local inputs of the first kNeutralStartFrames frames are always neutral (the fight is still fading in), so it
+//     does not matter whether a PC used its pre-seeded or the received copy of such a frame.
+// ----------------------------------------------------------------------------
+constexpr int32_t kNeutralStartFrames  = 32;
+constexpr int32_t kRepairRaiseTicks    = 60;  // longer than any normal resend
+constexpr int32_t kRepairLowerTicks    = 150; // later than "raise": two PCs with this code must not swap their delays
+
+ccNetSlotPlayerEntry* StartFrameEntry(ccNetFreeBattleSync* pSync, int32_t frame, int32_t player) noexcept {
+    ccNetFrameSlot* slot = g_fnInputBufGetOrAdvanceSlot(pSync->m_pInputBuffer, frame);
+    if (!slot) return nullptr;
+    slot->frameNumber = frame;
+    return &slot->players[player];
+}
+
+void ClearInputs(ccNetSlotPlayerEntry& e) noexcept {
+    e.buttons = 0;
+    std::memset(e.analogWords, 0, sizeof(e.analogWords));
+}
+
+void NeutralizeLocalStartFrame(ccNetFreeBattleSync* pSync, int32_t frame) noexcept {
+    if (!pSync || !pSync->m_pInputBuffer || !g_fnInputBufGetOrAdvanceSlot) return;
+    if (pSync->m_myPlayerIdx < 0 || pSync->m_myPlayerIdx >= 4 || frame < 1 || frame >= kNeutralStartFrames) return;
+    ccNetFrameSlot* slot = g_fnInputBufGetOrAdvanceSlot(pSync->m_pInputBuffer, frame);
+    if (!slot || slot->frameNumber != frame || slot->players[pSync->m_myPlayerIdx].bReceived == 0) return;
+    ClearInputs(slot->players[pSync->m_myPlayerIdx]);
+}
+
 bool PopNextSpectatorResendRequest(ccNetFreeBattleSync* pSync, int32_t& outFrame) noexcept {
     if (!pSync) return false;
     auto* pBytes = reinterpret_cast<uint8_t*>(pSync);
@@ -504,6 +541,111 @@ void RelayConfirmedFramesToSecondarySpectators(ccNetFreeBattleSync* pSync,
 
 } // namespace
 
+// Called once per battle tick by hk_ReceivePackets, before the game tries to advance.
+void RepairStartDelayMismatch(ccNetFreeBattleSync* pSync) noexcept {
+    if (!pSync || !pSync->m_pInputBuffer || !g_fnInputBufGetOrAdvanceSlot || !g_fnFreeSyncExtractFramePkt ||
+        !g_fnFreeSyncSerializeOneFrm) {
+        return;
+    }
+    ccNetInputBuffer* buf = pSync->m_pInputBuffer;
+    const int32_t me      = pSync->m_myPlayerIdx;
+    const int32_t cur     = buf->m_currentSyncFrame;
+    const int32_t delay   = pSync->m_netDelayFrames;
+    const int32_t sent    = pSync->m_sendFrameCounter;
+    if (pSync->m_battlerCount != 2 || (me != 0 && me != 1) || pSync->m_stallFrameCounter < kRepairRaiseTicks) return;
+    if (cur < 0 || buf->m_confirmedAllPlayersFrame != cur || delay < 1 || delay > 16) return;
+    if (sent != cur + delay || sent >= kNeutralStartFrames) return; // only the untouched opening state
+    const int32_t peer = 1 - me;
+
+    int32_t first = -1; // first frame really received from the opponent = his delay
+    for (int32_t f = 1; f <= 16; ++f) {
+        const ccNetSlotPlayerEntry* e = StartFrameEntry(pSync, f, peer);
+        if (e && e->bReceived != 0 && e->optionByte != 0) {
+            first = f;
+            break;
+        }
+    }
+    if (first < 0) return;
+    if (first <= delay) {
+        // Lower delay than ours: his very first packet can be lost without a resend request (we had pre-seeded that
+        // frame). He is stuck at frame d-1 and has therefore sent exactly d .. 2d-1, so the last frame tells d as well.
+        int32_t last = first;
+        for (int32_t f = first; f < kNeutralStartFrames; ++f) {
+            const ccNetSlotPlayerEntry* e = StartFrameEntry(pSync, f, peer);
+            if (e && e->bReceived != 0 && e->optionByte != 0) last = f;
+        }
+        first = std::min(first, last / 2 + 1);
+    }
+    if (first == delay) return;
+
+    const bool    raise   = first > delay;
+    const int32_t newSent = cur + first;
+    if (newSent >= kNeutralStartFrames) return;
+    if (raise ? (cur != delay - 1) : (pSync->m_stallFrameCounter < kRepairLowerTicks)) return;
+
+    uint32_t sums[kNeutralStartFrames] = {};
+    for (int32_t f = delay; f <= sent; ++f) {
+        const ccNetSlotPlayerEntry* mine = StartFrameEntry(pSync, f, me);
+        if (!mine || mine->bReceived == 0) return;
+        sums[f] = mine->checksum;
+    }
+
+    // Local frames first..newSent belong to simulation frames 0..cur, exactly like delay..sent did before.
+    for (int32_t f = first; f <= newSent; ++f) {
+        ccNetSlotPlayerEntry* mine = StartFrameEntry(pSync, f, me);
+        if (!mine) return;
+        ClearInputs(*mine);
+        mine->optionByte = 1;
+        mine->checksum   = sums[f - first + delay];
+        mine->bReceived  = 1;
+    }
+    if (raise) {
+        for (int32_t f = delay; f < first; ++f) { // frames nobody will ever send: neutral for both, like the other seeds
+            for (int32_t p = 0; p < 2; ++p) {
+                ccNetSlotPlayerEntry* e = StartFrameEntry(pSync, f, p);
+                if (!e) continue;
+                ClearInputs(*e);
+                e->checksum  = 0;
+                e->bReceived = 1;
+            }
+        }
+    } else {
+        for (int32_t f = newSent + 1; f <= sent; ++f) { // sampled too early for the new delay: will be sampled again
+            ccNetSlotPlayerEntry* mine = StartFrameEntry(pSync, f, me);
+            if (mine) std::memset(mine, 0, sizeof(*mine));
+        }
+    }
+
+    pSync->m_netDelayFrames   = first;
+    pSync->m_sendFrameCounter = newSent;
+    pSync->m_worstRttMs       = GetSyntheticRttForFrames(first - pSync->m_extraDelayOffset);
+    s_LastPackedSendFrame          = -1;
+    s_LastPackedSpectatorSendFrame = -1;
+    g_Telemetry.activeDelayFrames.store(first);
+
+    int32_t conf = cur;
+    while (conf + 1 < kNeutralStartFrames) {
+        const ccNetSlotPlayerEntry* a = StartFrameEntry(pSync, conf + 1, 0);
+        const ccNetSlotPlayerEntry* b = StartFrameEntry(pSync, conf + 1, 1);
+        if (!a || !b || a->bReceived == 0 || b->bReceived == 0) break;
+        ++conf;
+    }
+    buf->m_confirmedAllPlayersFrame = conf;
+
+    // Send them, highest first: when the missing one arrives, the corrected copies of the later ones are already there.
+    for (int32_t f = newSent; f >= first; --f) {
+        uint8_t raw[32] = {};
+        alignas(16) ccNetFrameInputPacket pkt = {};
+        g_fnFreeSyncExtractFramePkt(pSync, &pkt, f);
+        const uint8_t* end = g_fnFreeSyncSerializeOneFrm(raw, &pkt);
+        SendAuxiliaryDatagramToBattlers(pSync, raw, static_cast<uint32_t>(end - raw));
+    }
+
+    LogNetcode("[StartRepair] Stuck at frame %d for %d ticks: the opponent (m%d) uses an input delay of %d f, this PC %d f "
+               "-> this PC now uses %d f too, confirmed frame %d, the fight goes on.",
+               cur, pSync->m_stallFrameCounter, static_cast<int>(pSync->m_memberIds[peer]), first, delay, first, conf);
+}
+
 void ResetSpectatorRelayState() noexcept {
     for (auto& c : g_WatcherRelayCursors) {
         c = WatcherRelayCursor{};
@@ -676,6 +818,7 @@ int32_t __fastcall hk_BuildBattlerSendPacket(ccNetFreeBattleSync* pSync) {
     if (!modSerializes) {
         return origFrameCount;
     }
+    NeutralizeLocalStartFrame(pSync, pSync->m_sendFrameCounter);
 
     const int32_t currentFrame = pSync->m_sendFrameCounter;
     if (currentFrame != s_LastPackedSendFrame) {

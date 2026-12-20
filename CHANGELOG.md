@@ -2,6 +2,11 @@
 
 Toutes les évolutions notables de ce projet sont documentées ici.
 
+## [24] - 2026-12-19
+
+- **Combats de ligue / tournoi bloqués dès le début** : dans un groupe sans l'hôte du salon, un adversaire sans le mod (ou avec une ancienne version) peut utiliser un autre délai d'entrée que nous ; chaque PC attendait alors des images jamais envoyées, jusqu'à la déconnexion. Le mod détecte ce cas après environ une seconde, adopte le délai de l'adversaire et le combat continue (journal `[StartRepair]`).
+- **Délai de départ en ligue / tournoi** : dans ces groupes, le mod ne force plus 4 images ; il calcule le délai comme le jeu d'origine, donc comme un adversaire sans le mod.
+
 ## [23] - 2026-12-19
 
 - **Désinstallation en un double-clic** : `UDALIT_MOD.bat`, placé à côté de `NSUNSC.exe`, retire entièrement le mod (DLL, réglages, journaux, Nekros, `mods/`, `mod_overlay/`) vers la Corbeille et restaure les fichiers d'origine du jeu.
